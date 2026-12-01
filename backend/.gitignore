@@ -1,0 +1,9 @@
+target/
+.mvn/
+!.mvn/wrapper/maven-wrapper.jar
+.idea/
+*.iml
+.env
+.env.local
+application-local.yml
+*.log

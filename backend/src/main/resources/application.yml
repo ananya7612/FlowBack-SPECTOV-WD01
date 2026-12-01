@@ -1,0 +1,35 @@
+spring:
+  application:
+    name: flowback-backend
+
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/flowback_db?serverTimezone=UTC}
+    username: ${DB_USERNAME:}
+    password: ${DB_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: false
+
+  flyway:
+    enabled: ${FLOWBACK_FLYWAY_ENABLED:false}
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+
+server:
+  port: ${SERVER_PORT:8080}
+
+flowback:
+  security:
+    cors:
+      allowed-origins: ${FLOWBACK_CORS_ALLOWED_ORIGINS:http://localhost:5173}
+    jwt:
+      secret: ${FLOWBACK_JWT_SECRET:}
+      issuer: ${FLOWBACK_JWT_ISSUER:flowback-api}
+      access-token-ttl-seconds: ${FLOWBACK_JWT_ACCESS_TTL_SECONDS:900}
+      refresh-token-ttl-seconds: ${FLOWBACK_REFRESH_TTL_SECONDS:2592000}
