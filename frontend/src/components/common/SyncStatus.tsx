@@ -6,13 +6,22 @@ import {
     HardDrive,
 } from 'lucide-react'
 
-type Status = 'synced' | 'syncing' | 'pending' | 'error' | 'local'
+export type SyncIndicatorStatus =
+    | 'synced'
+    | 'syncing'
+    | 'pending'
+    | 'error'
+    | 'local'
 
 interface SyncStatusProps {
-    status: Status
+    status: SyncIndicatorStatus
+    message?: string
 }
 
-const config = {
+const config: Record<
+    SyncIndicatorStatus,
+    { label: string; icon: typeof Cloud; color: string }
+> = {
     local: {
         label: 'Local persistence active (cloud sync not connected)',
         icon: HardDrive,
@@ -40,7 +49,7 @@ const config = {
     },
 }
 
-function SyncStatus({ status }: SyncStatusProps) {
+function SyncStatus({ status, message }: SyncStatusProps) {
     const item = config[status]
     const Icon = item.icon
 
@@ -49,7 +58,7 @@ function SyncStatus({ status }: SyncStatusProps) {
             className={`inline-flex items-center gap-2 rounded-full px-3 py-2 text-sm ${item.color}`}
         >
             <Icon size={16} />
-            {item.label}
+            <span>{message ?? item.label}</span>
         </div>
     )
 }

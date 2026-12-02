@@ -43,7 +43,9 @@ function ActivityTimeline() {
             title:
                 snapshot.reason === 'pre-restore'
                     ? 'Pre-restore safety backup created'
-                    : 'Snapshot saved locally',
+                    : snapshot.syncStatus === 'synced' && snapshot.serverVersion
+                      ? `Snapshot v${snapshot.serverVersion} synced`
+                      : 'Snapshot saved locally',
             subtitle:
                 workspaceNameById.get(snapshot.workspaceId) ??
                 'Workspace snapshot',
@@ -59,7 +61,10 @@ function ActivityTimeline() {
         .slice(0, 2)
         .map((workspace) => ({
             id: `ws-${workspace.id}`,
-            title: 'Workspace created locally',
+            title:
+                workspace.syncStatus === 'synced'
+                    ? 'Workspace synced'
+                    : 'Workspace created locally',
             subtitle: workspace.name,
             timestamp: new Date(workspace.updatedAt).toLocaleString(),
             icon: FolderPlus,

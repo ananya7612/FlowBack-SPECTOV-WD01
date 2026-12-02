@@ -10,6 +10,12 @@ import {
     StickyNote,
     Camera,
     AlertTriangle,
+    Pencil,
+    Trash2,
+    RefreshCw,
+    Eye,
+    Search,
+    X,
 } from 'lucide-react'
 
 import {
@@ -23,6 +29,8 @@ import {
 } from 'recharts'
 
 import {
+    canEditWorkspace,
+    canManageWorkspace,
     useWorkspaceStore,
     WORKSPACES_STORAGE_KEY,
     type Workspace,
@@ -33,11 +41,13 @@ import {
     STATE_ENGINE_STORAGE_KEY,
     useWorkspaceStateStore,
     type WorkspaceSession,
+    type WorkspaceSnapshot,
 } from '../store/workspaceStateStore'
 import {
     selectKeyStatus,
     useStorageStatusStore,
 } from '../store/storageStatusStore'
+import { useAuthStore } from '../store/authStore'
 
 const NOTES_DEBOUNCE_MS = 450
 const SCROLL_THROTTLE_MS = 250
@@ -67,6 +77,7 @@ const sales = [
 type ActionNotice =
     | { type: 'snapshot'; message: string }
     | { type: 'restored'; message: string }
+    | { type: 'warning'; message: string }
     | { type: 'error'; message: string }
     | null
 
@@ -77,8 +88,15 @@ interface WorkspaceEditorProps {
 
 function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
     const navigate = useNavigate()
+    const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
 
     const session = useWorkspaceStateStore((state) => state.sessions[id])
+    const isLoadingSnapshots = useWorkspaceStateStore(
+        (state) => state.isLoadingSnapshots
+    )
+    const snapshotSyncError = useWorkspaceStateStore(
+        (state) => state.snapshotSyncError
+    )
     const storageStatus = useStorageStatusStore((state) =>
         selectKeyStatus(state, STATE_ENGINE_STORAGE_KEY)
     )
@@ -91,15 +109,69 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
     const restoreSnapshot = useWorkspaceStateStore(
         (state) => state.restoreSnapshot
     )
+    const fetchSnapshotsRemote = useWorkspaceStateStore(
+        (state) => state.fetchSnapshotsRemote
+    )
+    const createSnapshotRemote = useWorkspaceStateStore(
+        (state) => state.createSnapshotRemote
+    )
+    const retryPendingSnapshotSync = useWorkspaceStateStore(
+        (state) => state.retryPendingSnapshotSync
+    )
+    const fetchSnapshotByIdRemote = useWorkspaceStateStore(
+        (state) => state.fetchSnapshotByIdRemote
+    )
+    const fetchSnapshotByVersionRemote = useWorkspaceStateStore(
+        (state) => state.fetchSnapshotByVersionRemote
+    )
+    const restoreSnapshotRemote = useWorkspaceStateStore(
+        (state) => state.restoreSnapshotRemote
+    )
 
-    // IMPORTANT: Subscribe to the stable snapshots array.
-    // Filter outside the Zustand selector to avoid infinite renders.
+    const updateWorkspaceRemote = useWorkspaceStore(
+        (state) => state.updateWorkspaceRemote
+    )
+    const deleteWorkspaceRemote = useWorkspaceStore(
+        (state) => state.deleteWorkspaceRemote
+    )
+
+    // Subscribe to the stable snapshots array and filter outside selector
     const allSnapshots = useWorkspaceStateStore((state) => state.snapshots)
     const snapshots = allSnapshots.filter((item) => item.workspaceId === id)
+
+    const canEdit = canEditWorkspace(workspace.role)
+    const canManage = canManageWorkspace(workspace.role)
 
     const [localNotes, setLocalNotes] = useState(() => session?.notes ?? '')
     const [hasPendingChanges, setHasPendingChanges] = useState(false)
     const [actionNotice, setActionNotice] = useState<ActionNotice>(null)
+    const [isSavingSnapshot, setIsSavingSnapshot] = useState(false)
+    const [retryingSnapshotId, setRetryingSnapshotId] = useState<string | null>(
+        null
+    )
+
+    // Edit workspace modal state
+    const [showEditModal, setShowEditModal] = useState(false)
+    const [editName, setEditName] = useState(workspace.name)
+    const [editClientSlug, setEditClientSlug] = useState(
+        workspace.clientSlug ?? ''
+    )
+    const [editDescription, setEditDescription] = useState(
+        workspace.description
+    )
+    const [editError, setEditError] = useState<string | null>(null)
+    const [isUpdatingWorkspace, setIsUpdatingWorkspace] = useState(false)
+
+    // Delete confirmation modal state
+    const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
+    const [deleteError, setDeleteError] = useState<string | null>(null)
+    const [isDeletingWorkspace, setIsDeletingWorkspace] = useState(false)
+
+    // Snapshot inspection & version lookup
+    const [versionInput, setVersionInput] = useState('')
+    const [isLookingUpVersion, setIsLookingUpVersion] = useState(false)
+    const [inspectedSnapshot, setInspectedSnapshot] =
+        useState<WorkspaceSnapshot | null>(null)
 
     const pendingNotesRef = useRef<string | null>(null)
     const pendingScrollRef = useRef<number | null>(null)
@@ -107,6 +179,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
     const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const isProgrammaticScrollRef = useRef(false)
     const scrollFrameRef = useRef<number | null>(null)
+    const hasSyncedNotesFromRemoteRef = useRef(false)
 
     const period = normalizePeriod(session?.period)
     const persistenceStatus = storageStatus.writeStatus
@@ -179,6 +252,27 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             isProgrammaticScrollRef.current = false
         }
     }, [id, ensureSession, restoreViewportScroll])
+
+    // Fetch backend snapshot history when authenticated
+    useEffect(() => {
+        if (!isAuthenticated) return
+        void fetchSnapshotsRemote(id).then(() => {
+            const updatedSession =
+                useWorkspaceStateStore.getState().sessions[id]
+            if (
+                updatedSession &&
+                !hasSyncedNotesFromRemoteRef.current &&
+                pendingNotesRef.current === null
+            ) {
+                hasSyncedNotesFromRemoteRef.current = true
+                setLocalNotes((prev) =>
+                    prev === '' && updatedSession.notes
+                        ? updatedSession.notes
+                        : prev
+                )
+            }
+        })
+    }, [id, isAuthenticated, fetchSnapshotsRemote])
 
     // Track page scroll position with throttling
     useEffect(() => {
@@ -272,6 +366,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
 
     // Update selected period immediately
     const handlePeriodChange = (value: string) => {
+        if (!canEdit) return
         flushPendingChanges()
         updateSession(id, {
             period: normalizePeriod(value),
@@ -281,6 +376,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
 
     // Update analyst notes locally and debounce IndexedDB persistence
     const handleNotesChange = (value: string) => {
+        if (!canEdit) return
         setLocalNotes(value)
         pendingNotesRef.current = value
         setHasPendingChanges(true)
@@ -301,27 +397,88 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         }, NOTES_DEBOUNCE_MS)
     }
 
-    // Flush latest changes and save snapshot
-    const handleSave = () => {
-        flushPendingChanges()
-        const snapshot = createSnapshot(id, 'manual')
-        if (!snapshot) {
+    // Flush latest changes and save snapshot (locally + backend when authenticated)
+    const handleSave = async () => {
+        if (!canEdit) {
             setActionNotice({
                 type: 'error',
-                message: 'Could not create snapshot for this workspace.',
+                message: 'Viewers cannot create snapshots in this workspace.',
             })
             return
         }
-        setActionNotice({
-            type: 'snapshot',
-            message: 'Snapshot saved locally',
-        })
+
+        flushPendingChanges()
+
+        if (!isAuthenticated) {
+            const snapshot = createSnapshot(id, 'manual')
+            if (!snapshot) {
+                setActionNotice({
+                    type: 'error',
+                    message: 'Could not create snapshot for this workspace.',
+                })
+                return
+            }
+            setActionNotice({
+                type: 'snapshot',
+                message: 'Snapshot saved locally',
+            })
+            return
+        }
+
+        setIsSavingSnapshot(true)
+        const result = await createSnapshotRemote(id, 'manual')
+        setIsSavingSnapshot(false)
+
+        if (!result.ok || !result.snapshot) {
+            setActionNotice({
+                type: 'error',
+                message:
+                    result.error ??
+                    'Could not create snapshot for this workspace.',
+            })
+            return
+        }
+
+        if (result.synced) {
+            setActionNotice({
+                type: 'snapshot',
+                message: `Snapshot synced (Server v${result.snapshot.serverVersion ?? '?'})`,
+            })
+        } else {
+            setActionNotice({
+                type: 'warning',
+                message: `Saved locally to IndexedDB (pending server sync: ${result.error ?? 'Network unavailable'})`,
+            })
+        }
+    }
+
+    const handleRetrySync = async (snapshotId: string) => {
+        setRetryingSnapshotId(snapshotId)
+        const result = await retryPendingSnapshotSync(id, snapshotId)
+        setRetryingSnapshotId(null)
+
+        if (result.synced && result.snapshot) {
+            setActionNotice({
+                type: 'snapshot',
+                message: `Synced snapshot v${result.snapshot.serverVersion ?? '?'} to server`,
+            })
+        } else {
+            setActionNotice({
+                type: 'warning',
+                message:
+                    result.error ?? 'Still unable to reach FlowBack server.',
+            })
+        }
     }
 
     // Flush current edits (so safety backup captures them), restore snapshot, and restore scroll
-    const handleRestore = (snapshotId: string) => {
+    const handleRestore = async (snapshotId: string) => {
         flushPendingChanges()
-        const result = restoreSnapshot(snapshotId)
+        const result = isAuthenticated
+            ? await restoreSnapshotRemote(id, snapshotId, {
+                  syncPreRestoreBackup: canEdit,
+              })
+            : restoreSnapshot(snapshotId)
 
         if (!result.ok || !result.snapshot) {
             setActionNotice({
@@ -345,6 +502,96 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         })
     }
 
+    const handleVersionLookup = async (e: React.FormEvent) => {
+        e.preventDefault()
+        const parsedVersion = Number.parseInt(versionInput.trim(), 10)
+        if (!Number.isFinite(parsedVersion) || parsedVersion < 1) {
+            setActionNotice({
+                type: 'error',
+                message: 'Enter a valid snapshot version number (1 or higher).',
+            })
+            return
+        }
+
+        setIsLookingUpVersion(true)
+        try {
+            const found = await fetchSnapshotByVersionRemote(id, parsedVersion)
+            setInspectedSnapshot(found)
+            setActionNotice(null)
+        } catch (err) {
+            setActionNotice({
+                type: 'error',
+                message:
+                    err instanceof Error
+                        ? err.message
+                        : `Snapshot version v${parsedVersion} not found.`,
+            })
+        } finally {
+            setIsLookingUpVersion(false)
+        }
+    }
+
+    const handleInspectSnapshot = async (snapshot: WorkspaceSnapshot) => {
+        if (!isAuthenticated || snapshot.syncStatus !== 'synced') {
+            setInspectedSnapshot(snapshot)
+            return
+        }
+
+        try {
+            const detailed = await fetchSnapshotByIdRemote(id, snapshot.id)
+            setInspectedSnapshot(detailed)
+        } catch {
+            setInspectedSnapshot(snapshot)
+        }
+    }
+
+    const handleUpdateWorkspace = async (e: React.FormEvent) => {
+        e.preventDefault()
+        setEditError(null)
+        if (!editName.trim()) {
+            setEditError('Workspace name is required.')
+            return
+        }
+
+        setIsUpdatingWorkspace(true)
+        try {
+            await updateWorkspaceRemote(id, {
+                name: editName.trim(),
+                clientSlug: editClientSlug.trim() || undefined,
+                description: editDescription.trim(),
+            })
+            setShowEditModal(false)
+            setActionNotice({
+                type: 'snapshot',
+                message: 'Workspace details updated.',
+            })
+        } catch (err) {
+            setEditError(
+                err instanceof Error
+                    ? err.message
+                    : 'Failed to update workspace.'
+            )
+        } finally {
+            setIsUpdatingWorkspace(false)
+        }
+    }
+
+    const handleDeleteWorkspace = async () => {
+        setDeleteError(null)
+        setIsDeletingWorkspace(true)
+        try {
+            await deleteWorkspaceRemote(id)
+            navigate('/', { replace: true })
+        } catch (err) {
+            setDeleteError(
+                err instanceof Error
+                    ? err.message
+                    : 'Failed to delete workspace.'
+            )
+            setIsDeletingWorkspace(false)
+        }
+    }
+
     // Determine honest persistence badge & footer status
     let headerBadgeText = '● Local storage ready'
     let headerBadgeClass = 'bg-slate-100 text-slate-700'
@@ -352,8 +599,14 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
     if (persistenceStatus === 'error' || persistenceError) {
         headerBadgeText = '● Save error'
         headerBadgeClass = 'bg-red-50 text-red-700'
-    } else if (hasPendingChanges || persistenceStatus === 'saving') {
-        headerBadgeText = '● Saving locally...'
+    } else if (
+        hasPendingChanges ||
+        persistenceStatus === 'saving' ||
+        isSavingSnapshot
+    ) {
+        headerBadgeText = isSavingSnapshot
+            ? '● Syncing snapshot...'
+            : '● Saving locally...'
         headerBadgeClass = 'bg-amber-50 text-amber-700'
     } else if (persistenceStatus === 'saved' || session?.lastSaved) {
         headerBadgeText = '● Saved locally'
@@ -380,6 +633,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             <div className="mx-auto max-w-7xl">
                 {/* Navigation */}
                 <button
+                    type="button"
                     onClick={() => {
                         flushPendingChanges()
                         navigate('/')
@@ -390,18 +644,46 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     Back to Dashboard
                 </button>
 
-                {/* Storage or action error banner */}
-                {(persistenceError || actionNotice?.type === 'error') && (
+                {/* Read-only notice for VIEWER role */}
+                {!canEdit && (
+                    <div
+                        role="status"
+                        className="mb-6 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-100 px-4 py-3 text-sm text-slate-700"
+                    >
+                        <Eye size={16} />
+                        <span>
+                            Read-only access (VIEWER). Editing workspace state,
+                            notes, and saving new snapshots are disabled.
+                        </span>
+                    </div>
+                )}
+
+                {/* Storage or action error / warning banner */}
+                {(persistenceError ||
+                    actionNotice?.type === 'error' ||
+                    actionNotice?.type === 'warning') && (
                     <div
                         role="alert"
-                        className="mb-6 flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+                        className={`mb-6 flex items-center gap-2 rounded-lg border px-4 py-3 text-sm ${
+                            actionNotice?.type === 'warning'
+                                ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                : 'border-red-200 bg-red-50 text-red-700'
+                        }`}
                     >
                         <AlertTriangle size={16} />
                         <span>
-                            {actionNotice?.type === 'error'
+                            {actionNotice?.type === 'error' ||
+                            actionNotice?.type === 'warning'
                                 ? actionNotice.message
                                 : `Local persistence error: ${persistenceError}`}
                         </span>
+                    </div>
+                )}
+
+                {snapshotSyncError && actionNotice?.type !== 'warning' && (
+                    <div className="mb-6 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                        <AlertTriangle size={16} />
+                        <span>Snapshot sync warning: {snapshotSyncError}</span>
                     </div>
                 )}
 
@@ -415,6 +697,17 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                             {workspace.isDemo && (
                                 <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
                                     Demo workspace
+                                </span>
+                            )}
+                            {workspace.role && (
+                                <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+                                    {workspace.role}
+                                </span>
+                            )}
+                            {typeof workspace.currentServerVersion ===
+                                'number' && (
+                                <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                                    Server v{workspace.currentServerVersion}
                                 </span>
                             )}
                         </div>
@@ -431,11 +724,45 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                             {headerBadgeText}
                         </span>
 
+                        {isAuthenticated && canEdit && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setEditName(workspace.name)
+                                    setEditClientSlug(
+                                        workspace.clientSlug ?? ''
+                                    )
+                                    setEditDescription(workspace.description)
+                                    setEditError(null)
+                                    setShowEditModal(true)
+                                }}
+                                className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                                <Pencil size={14} />
+                                Edit
+                            </button>
+                        )}
+
+                        {isAuthenticated && canManage && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setDeleteError(null)
+                                    setShowDeleteConfirm(true)
+                                }}
+                                className="flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-50"
+                            >
+                                <Trash2 size={14} />
+                                Delete
+                            </button>
+                        )}
+
                         <select
                             aria-label="Analytics period"
                             value={period}
+                            disabled={!canEdit}
                             onChange={(e) => handlePeriodChange(e.target.value)}
-                            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:cursor-not-allowed disabled:bg-slate-100"
                         >
                             <option value="3">Last 3 months</option>
                             <option value="6">Last 6 months</option>
@@ -443,11 +770,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                         </select>
 
                         <button
-                            onClick={handleSave}
-                            className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white hover:bg-indigo-700"
+                            type="button"
+                            disabled={!canEdit || isSavingSnapshot}
+                            onClick={() => void handleSave()}
+                            className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             <Camera size={16} />
-                            Save Snapshot
+                            {isSavingSnapshot
+                                ? 'Saving...'
+                                : 'Save Snapshot'}
                         </button>
                     </div>
                 </header>
@@ -585,10 +916,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     <textarea
                         aria-label="Analyst Notes"
                         value={localNotes}
+                        readOnly={!canEdit}
                         onChange={(e) => handleNotesChange(e.target.value)}
-                        placeholder="Write your analysis, observations and important findings..."
+                        placeholder={
+                            canEdit
+                                ? 'Write your analysis, observations and important findings...'
+                                : 'Read-only workspace notes'
+                        }
                         rows={5}
-                        className="w-full resize-y rounded-lg border border-slate-200 p-4 text-sm outline-none focus:border-indigo-500"
+                        className="w-full resize-y rounded-lg border border-slate-200 p-4 text-sm outline-none focus:border-indigo-500 read-only:bg-slate-50"
                     />
 
                     <div className="mt-3 flex items-center justify-between">
@@ -599,7 +935,8 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                 actionNotice?.type === 'error'
                                     ? 'text-red-600'
                                     : hasPendingChanges ||
-                                        persistenceStatus === 'saving'
+                                        persistenceStatus === 'saving' ||
+                                        actionNotice?.type === 'warning'
                                       ? 'text-amber-600'
                                       : 'text-slate-500'
                             }`}
@@ -608,22 +945,80 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                         </span>
 
                         <button
-                            onClick={handleSave}
-                            className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white hover:bg-indigo-700"
+                            type="button"
+                            disabled={!canEdit || isSavingSnapshot}
+                            onClick={() => void handleSave()}
+                            className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             <Save size={16} />
-                            Save Snapshot
+                            {isSavingSnapshot
+                                ? 'Saving...'
+                                : 'Save Snapshot'}
                         </button>
                     </div>
                 </section>
 
                 {/* Recovery Timeline */}
                 <section className="rounded-xl border bg-white p-6 shadow-sm">
-                    <h2 className="mb-4 text-lg font-semibold text-slate-900">
-                        Recovery Timeline
-                    </h2>
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <h2 className="text-lg font-semibold text-slate-900">
+                            Recovery Timeline
+                        </h2>
 
-                    {snapshots.length === 0 ? (
+                        {isAuthenticated && (
+                            <div className="flex flex-wrap items-center gap-2">
+                                <form
+                                    onSubmit={handleVersionLookup}
+                                    className="flex items-center gap-1.5"
+                                >
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        aria-label="Lookup snapshot version"
+                                        placeholder="Version #"
+                                        value={versionInput}
+                                        onChange={(e) =>
+                                            setVersionInput(e.target.value)
+                                        }
+                                        className="w-24 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                                    />
+                                    <button
+                                        type="submit"
+                                        disabled={isLookingUpVersion}
+                                        className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                    >
+                                        <Search size={13} />
+                                        Find
+                                    </button>
+                                </form>
+
+                                <button
+                                    type="button"
+                                    disabled={isLoadingSnapshots}
+                                    onClick={() =>
+                                        void fetchSnapshotsRemote(id)
+                                    }
+                                    className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                >
+                                    <RefreshCw
+                                        size={13}
+                                        className={
+                                            isLoadingSnapshots
+                                                ? 'animate-spin'
+                                                : ''
+                                        }
+                                    />
+                                    Sync History
+                                </button>
+                            </div>
+                        )}
+                    </div>
+
+                    {isLoadingSnapshots && snapshots.length === 0 ? (
+                        <p className="text-sm text-slate-500">
+                            Loading snapshot history from server...
+                        </p>
+                    ) : snapshots.length === 0 ? (
                         <p className="text-sm text-slate-500">
                             No snapshots yet. Save a snapshot to create your
                             first recovery point.
@@ -643,10 +1038,22 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                                     ? 'Safety Backup (Pre-Restore)'
                                                     : 'Workspace Snapshot'}
                                             </p>
+                                            {typeof snapshot.serverVersion ===
+                                                'number' && (
+                                                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+                                                    v{snapshot.serverVersion}
+                                                </span>
+                                            )}
                                             {snapshot.reason ===
                                                 'pre-restore' && (
                                                 <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
                                                     Auto-backup
+                                                </span>
+                                            )}
+                                            {snapshot.syncStatus ===
+                                                'pending' && (
+                                                <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
+                                                    Pending sync
                                                 </span>
                                             )}
                                         </div>
@@ -672,20 +1079,293 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                         )}
                                     </div>
 
-                                    <button
-                                        onClick={() =>
-                                            handleRestore(snapshot.id)
-                                        }
-                                        className="rounded-lg border border-indigo-200 px-4 py-2 text-sm text-indigo-600 hover:bg-indigo-50"
-                                    >
-                                        Restore
-                                    </button>
+                                    <div className="flex items-center gap-2">
+                                        {isAuthenticated &&
+                                            snapshot.syncStatus === 'pending' &&
+                                            canEdit && (
+                                                <button
+                                                    type="button"
+                                                    disabled={
+                                                        retryingSnapshotId ===
+                                                        snapshot.id
+                                                    }
+                                                    onClick={() =>
+                                                        void handleRetrySync(
+                                                            snapshot.id
+                                                        )
+                                                    }
+                                                    className="rounded-lg border border-amber-300 px-3 py-2 text-xs font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
+                                                >
+                                                    {retryingSnapshotId ===
+                                                    snapshot.id
+                                                        ? 'Syncing...'
+                                                        : 'Retry Sync'}
+                                                </button>
+                                            )}
+
+                                        {isAuthenticated && (
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    void handleInspectSnapshot(
+                                                        snapshot
+                                                    )
+                                                }
+                                                className="rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-600 hover:bg-slate-50"
+                                            >
+                                                Inspect
+                                            </button>
+                                        )}
+
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                void handleRestore(snapshot.id)
+                                            }
+                                            className="rounded-lg border border-indigo-200 px-4 py-2 text-sm text-indigo-600 hover:bg-indigo-50"
+                                        >
+                                            Restore
+                                        </button>
+                                    </div>
                                 </div>
                             ))}
                         </div>
                     )}
                 </section>
             </div>
+
+            {/* Edit Workspace Modal */}
+            {showEditModal && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
+                    <form
+                        onSubmit={handleUpdateWorkspace}
+                        className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl"
+                    >
+                        <div className="mb-5 flex items-center justify-between">
+                            <h2 className="text-lg font-bold text-slate-900">
+                                Edit Workspace
+                            </h2>
+                            <button
+                                type="button"
+                                aria-label="Close edit modal"
+                                onClick={() => setShowEditModal(false)}
+                            >
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        {editError && (
+                            <div
+                                role="alert"
+                                className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                            >
+                                {editError}
+                            </div>
+                        )}
+
+                        <label className="mb-1.5 block text-sm font-medium text-slate-700">
+                            Workspace name
+                        </label>
+                        <input
+                            value={editName}
+                            onChange={(e) => setEditName(e.target.value)}
+                            required
+                            maxLength={80}
+                            className="mb-4 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500"
+                        />
+
+                        <label className="mb-1.5 block text-sm font-medium text-slate-700">
+                            Client slug
+                        </label>
+                        <input
+                            value={editClientSlug}
+                            onChange={(e) => setEditClientSlug(e.target.value)}
+                            maxLength={120}
+                            className="mb-4 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500"
+                        />
+
+                        <label className="mb-1.5 block text-sm font-medium text-slate-700">
+                            Description
+                        </label>
+                        <textarea
+                            value={editDescription}
+                            onChange={(e) => setEditDescription(e.target.value)}
+                            rows={2}
+                            maxLength={250}
+                            className="mb-6 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500"
+                        />
+
+                        <div className="flex justify-end gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setShowEditModal(false)}
+                                className="rounded-lg border px-4 py-2 text-sm"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={isUpdatingWorkspace}
+                                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+                            >
+                                {isUpdatingWorkspace
+                                    ? 'Saving...'
+                                    : 'Save Changes'}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {/* Delete Workspace Confirmation Modal */}
+            {showDeleteConfirm && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
+                    <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+                        <h2 className="text-lg font-bold text-slate-900">
+                            Delete Workspace
+                        </h2>
+                        <p className="mt-2 text-sm text-slate-600">
+                            Delete{' '}
+                            <span className="font-semibold">
+                                {workspace.name}
+                            </span>
+                            ? This removes the workspace and its synced snapshot
+                            history on the server.
+                        </p>
+
+                        {deleteError && (
+                            <div
+                                role="alert"
+                                className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                            >
+                                {deleteError}
+                            </div>
+                        )}
+
+                        <div className="mt-6 flex justify-end gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setShowDeleteConfirm(false)}
+                                className="rounded-lg border px-4 py-2 text-sm"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                disabled={isDeletingWorkspace}
+                                onClick={() => void handleDeleteWorkspace()}
+                                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-60"
+                            >
+                                {isDeletingWorkspace
+                                    ? 'Deleting...'
+                                    : 'Delete Workspace'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Inspect Snapshot Modal */}
+            {inspectedSnapshot && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
+                    <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl">
+                        <div className="mb-4 flex items-center justify-between">
+                            <h2 className="text-lg font-bold text-slate-900">
+                                Snapshot Details
+                                {inspectedSnapshot.serverVersion
+                                    ? ` · v${inspectedSnapshot.serverVersion}`
+                                    : ''}
+                            </h2>
+                            <button
+                                type="button"
+                                aria-label="Close snapshot details"
+                                onClick={() => setInspectedSnapshot(null)}
+                            >
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        <dl className="space-y-2 text-sm text-slate-600">
+                            <div className="flex justify-between gap-4">
+                                <dt className="font-medium text-slate-500">
+                                    Snapshot ID
+                                </dt>
+                                <dd className="truncate font-mono text-xs text-slate-800">
+                                    {inspectedSnapshot.id}
+                                </dd>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                                <dt className="font-medium text-slate-500">
+                                    Period
+                                </dt>
+                                <dd>
+                                    Last{' '}
+                                    {normalizePeriod(inspectedSnapshot.period)}{' '}
+                                    months
+                                </dd>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                                <dt className="font-medium text-slate-500">
+                                    Scroll Position
+                                </dt>
+                                <dd>
+                                    {normalizeScrollY(
+                                        inspectedSnapshot.scrollY
+                                    )}
+                                    px
+                                </dd>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                                <dt className="font-medium text-slate-500">
+                                    Reason
+                                </dt>
+                                <dd>
+                                    {inspectedSnapshot.reason ?? 'manual'}
+                                </dd>
+                            </div>
+                            <div className="flex justify-between gap-4">
+                                <dt className="font-medium text-slate-500">
+                                    Captured At
+                                </dt>
+                                <dd>
+                                    {new Date(
+                                        inspectedSnapshot.createdAt
+                                    ).toLocaleString()}
+                                </dd>
+                            </div>
+                            <div>
+                                <dt className="mb-1 font-medium text-slate-500">
+                                    Notes
+                                </dt>
+                                <dd className="max-h-36 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                                    {inspectedSnapshot.notes || '(No notes)'}
+                                </dd>
+                            </div>
+                        </dl>
+
+                        <div className="mt-6 flex justify-end gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setInspectedSnapshot(null)}
+                                className="rounded-lg border px-4 py-2 text-sm"
+                            >
+                                Close
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    const targetId = inspectedSnapshot.id
+                                    setInspectedSnapshot(null)
+                                    void handleRestore(targetId)
+                                }}
+                                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+                            >
+                                Restore Snapshot
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     )
 }
@@ -693,6 +1373,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
 function WorkspacePage() {
     const { id } = useParams()
     const navigate = useNavigate()
+    const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
 
     const workspacesHasHydrated = useStorageStatusStore(
         (state) => selectKeyStatus(state, WORKSPACES_STORAGE_KEY).hasHydrated
@@ -703,12 +1384,40 @@ function WorkspacePage() {
     const workspace = useWorkspaceStore((state) =>
         state.workspaces.find((item) => item.id === id)
     )
+    const remoteError = useWorkspaceStore((state) => state.remoteError)
+    const loadWorkspaceRemote = useWorkspaceStore(
+        (state) => state.loadWorkspaceRemote
+    )
 
-    if (!workspacesHasHydrated || !stateHasHydrated) {
+    const [remoteResolvedId, setRemoteResolvedId] = useState<string | null>(
+        null
+    )
+
+    useEffect(() => {
+        if (!isAuthenticated || !id) return
+        let cancelled = false
+        void loadWorkspaceRemote(id).finally(() => {
+            if (!cancelled) {
+                setRemoteResolvedId(id)
+            }
+        })
+        return () => {
+            cancelled = true
+        }
+    }, [id, isAuthenticated, loadWorkspaceRemote])
+
+    const waitingForRemoteLookup =
+        Boolean(isAuthenticated && id) &&
+        remoteResolvedId !== id &&
+        !workspace
+
+    if (!workspacesHasHydrated || !stateHasHydrated || waitingForRemoteLookup) {
         return (
             <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
                 <div className="rounded-xl border border-slate-200 bg-white px-6 py-5 text-sm text-slate-600 shadow-sm">
-                    Loading workspace from local storage...
+                    {waitingForRemoteLookup
+                        ? 'Loading workspace from server...'
+                        : 'Loading workspace from local storage...'}
                 </div>
             </div>
         )
@@ -721,10 +1430,13 @@ function WorkspacePage() {
                     Workspace not found
                 </h1>
                 <p className="mt-2 text-sm text-slate-500">
-                    The requested workspace does not exist in local storage.
+                    {isAuthenticated && remoteError
+                        ? remoteError
+                        : 'The requested workspace does not exist in storage.'}
                 </p>
 
                 <button
+                    type="button"
                     onClick={() => navigate('/')}
                     className="mt-4 text-sm font-medium text-indigo-600 hover:text-indigo-700"
                 >
