@@ -28,6 +28,7 @@ export class ApiError extends Error {
 export interface ApiAuthBridge {
     getAccessToken: () => string | null
     getRefreshToken: () => string | null
+    getAuthContextKey?: () => string
     onTokensRefreshed: (auth: AuthResponse) => void
     onSessionExpired: () => void
 }
@@ -39,7 +40,23 @@ let authBridge: ApiAuthBridge = {
     onSessionExpired: () => undefined,
 }
 
-let inFlightRefresh: Promise<string | null> | null = null
+type RefreshOutcome =
+    | { status: 'refreshed'; accessToken: string }
+    | { status: 'expired'; error: ApiError }
+    | { status: 'network-error'; error: ApiError }
+    | { status: 'transient-error'; error: ApiError }
+    | { status: 'stale' }
+    | { status: 'no-refresh-token' }
+
+interface InFlightRefreshEntry {
+    id: number
+    contextKey: string | undefined
+    refreshToken: string
+    promise: Promise<RefreshOutcome>
+}
+
+let inFlightRefresh: InFlightRefreshEntry | null = null
+let nextRefreshId = 0
 
 export function registerApiAuthBridge(bridge: ApiAuthBridge): void {
     authBridge = bridge
@@ -103,17 +120,49 @@ async function parseErrorResponse(
     })
 }
 
-async function performRefreshToken(): Promise<string | null> {
-    if (inFlightRefresh) {
-        return inFlightRefresh
+function isConfirmedSessionInvalidStatus(status: number): boolean {
+    return status === 401 || status === 403
+}
+
+function hasAuthContextChanged(
+    startedContextKey: string | undefined,
+    startedRefreshToken?: string
+): boolean {
+    if (
+        startedContextKey !== undefined &&
+        authBridge.getAuthContextKey?.() !== startedContextKey
+    ) {
+        return true
     }
 
+    if (
+        startedRefreshToken !== undefined &&
+        authBridge.getRefreshToken() !== startedRefreshToken
+    ) {
+        return true
+    }
+
+    return false
+}
+
+async function performRefreshToken(): Promise<RefreshOutcome> {
     const refreshToken = authBridge.getRefreshToken()
     if (!refreshToken) {
-        return null
+        return { status: 'no-refresh-token' }
     }
 
-    inFlightRefresh = (async () => {
+    const startedContextKey = authBridge.getAuthContextKey?.()
+
+    if (
+        inFlightRefresh &&
+        inFlightRefresh.contextKey === startedContextKey &&
+        inFlightRefresh.refreshToken === refreshToken
+    ) {
+        return inFlightRefresh.promise
+    }
+
+    const refreshId = ++nextRefreshId
+    const promise = (async (): Promise<RefreshOutcome> => {
         try {
             const response = await fetch(buildApiUrl('/v1/auth/refresh'), {
                 method: 'POST',
@@ -124,22 +173,63 @@ async function performRefreshToken(): Promise<string | null> {
                 body: JSON.stringify({ refreshToken }),
             })
 
+            if (hasAuthContextChanged(startedContextKey, refreshToken)) {
+                return { status: 'stale' }
+            }
+
             if (!response.ok) {
-                authBridge.onSessionExpired()
-                return null
+                const apiError = await parseErrorResponse(
+                    response,
+                    '/v1/auth/refresh'
+                )
+                if (hasAuthContextChanged(startedContextKey, refreshToken)) {
+                    return { status: 'stale' }
+                }
+                if (isConfirmedSessionInvalidStatus(response.status)) {
+                    authBridge.onSessionExpired()
+                    return { status: 'expired', error: apiError }
+                }
+                return { status: 'transient-error', error: apiError }
             }
 
             const data = (await response.json()) as AuthResponse
+            if (hasAuthContextChanged(startedContextKey, refreshToken)) {
+                return { status: 'stale' }
+            }
             authBridge.onTokensRefreshed(data)
-            return data.accessToken
-        } catch {
-            return null
+            return { status: 'refreshed', accessToken: data.accessToken }
+        } catch (err) {
+            if (hasAuthContextChanged(startedContextKey, refreshToken)) {
+                return { status: 'stale' }
+            }
+            const networkError =
+                err instanceof ApiError
+                    ? err
+                    : new ApiError({
+                          message:
+                              err instanceof Error && err.message
+                                  ? err.message
+                                  : 'Network error: unable to reach FlowBack server.',
+                          status: 0,
+                          error: 'Network Error',
+                          path: '/v1/auth/refresh',
+                          isNetworkError: true,
+                      })
+            return { status: 'network-error', error: networkError }
         } finally {
-            inFlightRefresh = null
+            if (inFlightRefresh?.id === refreshId) {
+                inFlightRefresh = null
+            }
         }
     })()
 
-    return inFlightRefresh
+    inFlightRefresh = {
+        id: refreshId,
+        contextKey: startedContextKey,
+        refreshToken,
+        promise,
+    }
+    return promise
 }
 
 export interface ApiRequestOptions {
@@ -148,6 +238,7 @@ export interface ApiRequestOptions {
     headers?: Record<string, string>
     auth?: boolean
     retryOnUnauthorized?: boolean
+    acceptStatuses?: number[]
     signal?: AbortSignal
 }
 
@@ -167,6 +258,7 @@ export async function apiRequest<T>(
         headers = {},
         auth = true,
         retryOnUnauthorized = true,
+        acceptStatuses = [],
         signal,
     } = options
 
@@ -217,29 +309,55 @@ export async function apiRequest<T>(
         }
     }
 
+    const startedContextKey = auth ? authBridge.getAuthContextKey?.() : undefined
+
     let response = await executeFetch()
 
     const normalizedPath = path.split('?')[0] ?? path
+    let sessionExpirationHandled = false
+    let skipExpiryNotification = false
+
     if (
         response.status === 401 &&
         auth &&
         retryOnUnauthorized &&
         !AUTH_NO_RETRY_PATHS.has(normalizedPath)
     ) {
-        const newAccessToken = await performRefreshToken()
-        if (newAccessToken) {
-            response = await executeFetch(newAccessToken)
-        } else if (authBridge.getRefreshToken()) {
-            authBridge.onSessionExpired()
+        if (hasAuthContextChanged(startedContextKey)) {
+            skipExpiryNotification = true
+        } else {
+            const refreshOutcome = await performRefreshToken()
+            if (refreshOutcome.status === 'refreshed') {
+                if (hasAuthContextChanged(startedContextKey)) {
+                    skipExpiryNotification = true
+                } else {
+                    response = await executeFetch(refreshOutcome.accessToken)
+                }
+            } else if (
+                refreshOutcome.status === 'network-error' ||
+                refreshOutcome.status === 'transient-error'
+            ) {
+                throw refreshOutcome.error
+            } else if (refreshOutcome.status === 'expired') {
+                sessionExpirationHandled = true
+            } else if (refreshOutcome.status === 'stale') {
+                skipExpiryNotification = true
+            }
         }
     }
 
-    if (!response.ok) {
+    const isAcceptedStatus =
+        response.ok || acceptStatuses.includes(response.status)
+
+    if (!isAcceptedStatus) {
         const apiError = await parseErrorResponse(response, path)
         if (
             apiError.status === 401 &&
             auth &&
-            !AUTH_NO_RETRY_PATHS.has(normalizedPath)
+            !AUTH_NO_RETRY_PATHS.has(normalizedPath) &&
+            !sessionExpirationHandled &&
+            !skipExpiryNotification &&
+            !hasAuthContextChanged(startedContextKey)
         ) {
             authBridge.onSessionExpired()
         }

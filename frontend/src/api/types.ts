@@ -110,3 +110,76 @@ export interface WorkspaceSnapshotResponse {
     deviceSessionId: string | null
     createdAt: string
 }
+
+export type SyncOutcome = 'SUCCESS' | 'CONFLICT'
+
+export interface SyncRequest {
+    idempotencyKey: string
+    baseServerVersion: number
+    localRevision: number
+    schemaVersion: number
+    snapshotJson: WorkspaceSnapshotPayload
+}
+
+export type ConflictStatus = 'OPEN' | 'RESOLVED'
+
+export type ConflictResolutionStrategy =
+    | 'KEEP_SERVER'
+    | 'KEEP_CLIENT'
+    | 'MERGE'
+
+export interface ConflictResponse {
+    id: string
+    workspaceId: string
+    syncOperationId: string | null
+    baseServerVersion: number
+    serverVersion: number
+    serverSnapshotId: string | null
+    serverSnapshotJson: WorkspaceSnapshotPayload | null
+    clientSnapshotJson: WorkspaceSnapshotPayload
+    status: ConflictStatus | string
+    resolutionStrategy: ConflictResolutionStrategy | string | null
+    resolvedSnapshotId: string | null
+    resolvedByUserId: string | null
+    createdAt: string
+    resolvedAt: string | null
+}
+
+export interface SyncResponse {
+    syncOperationId: string
+    workspaceId: string
+    idempotencyKey: string
+    outcome: SyncOutcome | string
+    responseStatus: number
+    baseServerVersion: number
+    localRevision: number
+    resultingServerVersion: number
+    schemaVersion: number
+    snapshotId: string | null
+    snapshot: WorkspaceSnapshotResponse | null
+    conflict: ConflictResponse | null
+    createdAt: string
+}
+
+export interface ResolveConflictRequest {
+    strategy: ConflictResolutionStrategy
+    mergedSnapshotJson?: WorkspaceSnapshotPayload
+    schemaVersion?: number
+}
+
+export type RecoveryEventType =
+    | 'SYNC_SUCCESS'
+    | 'SYNC_CONFLICT'
+    | 'CONFLICT_RESOLVED'
+
+export interface RecoveryEventResponse {
+    id: string
+    workspaceId: string
+    actorUserId: string
+    deviceSessionId: string | null
+    eventType: RecoveryEventType | string
+    sourceSnapshotId: string | null
+    targetSnapshotId: string | null
+    detailsJson: Record<string, unknown> | null
+    createdAt: string
+}

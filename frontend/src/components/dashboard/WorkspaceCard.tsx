@@ -3,6 +3,8 @@ import type { Workspace } from '../../store/workspaceStore'
 
 interface Props {
     workspace: Workspace
+    hasPendingSync?: boolean
+    openConflictCount?: number
     onClick: () => void
 }
 
@@ -29,7 +31,14 @@ function roleBadgeStyle(role?: string): string {
     return 'bg-slate-100 text-slate-600'
 }
 
-function WorkspaceCard({ workspace, onClick }: Props) {
+function WorkspaceCard({
+    workspace,
+    hasPendingSync = false,
+    openConflictCount = 0,
+    onClick,
+}: Props) {
+    const showPending =
+        hasPendingSync || workspace.syncStatus === 'pending'
     return (
         <button
             type="button"
@@ -54,30 +63,41 @@ function WorkspaceCard({ workspace, onClick }: Props) {
                             {workspace.role}
                         </span>
                     )}
-                    {workspace.syncStatus === 'pending' && (
+                    {openConflictCount > 0 && (
+                        <span className="rounded-full bg-red-50 px-2.5 py-0.5 text-xs font-medium text-red-700">
+                            Conflict
+                        </span>
+                    )}
+                    {showPending && (
                         <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700">
                             Pending sync
                         </span>
                     )}
-                    <ArrowUpRight className="text-slate-400" size={20} />
+                    <ArrowUpRight
+                        className="text-slate-500"
+                        size={20}
+                        aria-hidden="true"
+                    />
                 </div>
             </div>
 
-            <h3 className="mt-4 font-semibold text-slate-900">
+            <h3 className="mt-4 truncate font-semibold text-slate-900">
                 {workspace.name}
             </h3>
 
-            <p className="mt-1 truncate text-sm text-slate-500">
+            <p className="mt-1 truncate text-sm text-slate-600">
                 {workspace.description}
             </p>
 
-            <div className="mt-5 flex items-center justify-between gap-2 text-xs text-slate-400">
-                <span className="flex items-center gap-1.5">
-                    <Clock size={14} />
-                    {formatUpdatedAt(workspace.updatedAt)}
+            <div className="mt-5 flex items-center justify-between gap-2 text-xs text-slate-500">
+                <span className="flex min-w-0 items-center gap-1.5 truncate">
+                    <Clock size={14} className="shrink-0" aria-hidden="true" />
+                    <span className="truncate">
+                        {formatUpdatedAt(workspace.updatedAt)}
+                    </span>
                 </span>
                 {typeof workspace.currentServerVersion === 'number' && (
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-600">
+                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700">
                         v{workspace.currentServerVersion}
                     </span>
                 )}

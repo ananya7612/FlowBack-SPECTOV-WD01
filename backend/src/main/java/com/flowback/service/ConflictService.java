@@ -187,6 +187,7 @@ public class ConflictService {
         details.put("conflictId", savedConflict.getId().toString());
         details.put("strategy", request.strategy().name());
         details.put("baseServerVersion", conflict.getBaseServerVersion());
+        details.put("conflictServerVersion", conflict.getServerVersion());
         details.put("previousServerVersion", previousServerVersion);
         details.put("resolvedServerVersion", resolvedSnapshot != null ? resolvedSnapshot.getServerVersion() : previousServerVersion);
 
@@ -212,6 +213,7 @@ public class ConflictService {
         if (currentServerVersion > 0) {
             return workspaceSnapshotRepository
                     .findByWorkspaceIdAndServerVersion(workspace.getId(), currentServerVersion)
+                    .or(() -> workspaceSnapshotRepository.findTopByWorkspaceIdOrderByServerVersionDescCreatedAtDesc(workspace.getId()))
                     .orElse(conflict.getServerSnapshot());
         }
         return conflict.getServerSnapshot();

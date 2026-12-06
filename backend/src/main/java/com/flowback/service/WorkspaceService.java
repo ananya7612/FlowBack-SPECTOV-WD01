@@ -1,3 +1,4 @@
+
 package com.flowback.service;
 
 import com.flowback.dto.workspace.CreateWorkspaceRequest;
@@ -34,6 +35,8 @@ import java.util.UUID;
 @Service
 public class WorkspaceService {
 
+    private static final String DEFAULT_DASHBOARD_ID = "business-analyst";
+
     private final WorkspaceRepository workspaceRepository;
     private final WorkspaceMemberRepository workspaceMemberRepository;
     private final UserRepository userRepository;
@@ -49,8 +52,7 @@ public class WorkspaceService {
             WorkspaceSnapshotRepository workspaceSnapshotRepository,
             SyncOperationRepository syncOperationRepository,
             StateConflictRepository stateConflictRepository,
-            RecoveryEventRepository recoveryEventRepository
-    ) {
+            RecoveryEventRepository recoveryEventRepository) {
         this.workspaceRepository = workspaceRepository;
         this.workspaceMemberRepository = workspaceMemberRepository;
         this.userRepository = userRepository;
@@ -63,8 +65,7 @@ public class WorkspaceService {
     @Transactional
     public WorkspaceResponse createWorkspace(
             AuthenticatedPrincipal principal,
-            CreateWorkspaceRequest request
-    ) {
+            CreateWorkspaceRequest request) {
         User user = requireActiveUser(principal);
 
         if (request.id() != null && workspaceRepository.existsById(request.id())) {
@@ -76,10 +77,15 @@ public class WorkspaceService {
         Workspace workspace = new Workspace();
         workspace.setId(request.id() != null ? request.id() : UUID.randomUUID());
         workspace.setName(request.name().trim());
-        workspace.setDashboardId(blankToNull(request.dashboardId()));
+
+        String dashboardId = blankToNull(request.dashboardId());
+        workspace.setDashboardId(
+                dashboardId != null ? dashboardId : DEFAULT_DASHBOARD_ID);
+
         workspace.setClientSlug(blankToNull(request.clientSlug()));
         workspace.setCurrentServerVersion(0);
-        workspace.setSchemaVersion(request.schemaVersion() != null ? request.schemaVersion() : 1);
+        workspace.setSchemaVersion(
+                request.schemaVersion() != null ? request.schemaVersion() : 1);
         workspace.setCreatedAt(now);
         workspace.setUpdatedAt(now);
 
@@ -95,6 +101,7 @@ public class WorkspaceService {
             workspaceMemberRepository.save(ownerMembership);
 
             return WorkspaceResponse.from(savedWorkspace, WorkspaceRole.OWNER.name());
+
         } catch (DataIntegrityViolationException ex) {
             throw new ConflictException("Workspace conflicts with an existing record");
         }
@@ -104,22 +111,19 @@ public class WorkspaceService {
     public PagedResponse<WorkspaceResponse> listWorkspaces(
             AuthenticatedPrincipal principal,
             int page,
-            int size
-    ) {
+            int size) {
         requireActiveUser(principal);
 
         Page<WorkspaceMember> memberships = workspaceMemberRepository.findAllByUserIdWithWorkspace(
                 principal.userId(),
-                PageRequest.of(page, size)
-        );
+                PageRequest.of(page, size));
 
         List<WorkspaceResponse> items = memberships.getContent().stream()
                 .map(member -> WorkspaceResponse.from(
                         member.getWorkspace(),
                         WorkspaceRole.fromValue(member.getRole())
                                 .map(Enum::name)
-                                .orElse(member.getRole())
-                ))
+                                .orElse(member.getRole())))
                 .toList();
 
         return new PagedResponse<>(
@@ -127,12 +131,13 @@ public class WorkspaceService {
                 memberships.getNumber(),
                 memberships.getSize(),
                 memberships.getTotalElements(),
-                memberships.getTotalPages()
-        );
+                memberships.getTotalPages());
     }
 
     @Transactional(readOnly = true)
-    public WorkspaceResponse getWorkspace(AuthenticatedPrincipal principal, UUID workspaceId) {
+    public WorkspaceResponse getWorkspace(
+            AuthenticatedPrincipal principal,
+            UUID workspaceId) {
         requireActiveUser(principal);
 
         Workspace workspace = findWorkspaceOrThrow(workspaceId);
@@ -140,7 +145,8 @@ public class WorkspaceService {
         WorkspaceRole role = parseRoleOrDeny(membership.getRole());
 
         if (!role.canRead()) {
-            throw new AccessDeniedException("Insufficient permissions to view this workspace");
+            throw new AccessDeniedException(
+                    "Insufficient permissions to view this workspace");
         }
 
         return WorkspaceResponse.from(workspace, role.name());
@@ -150,8 +156,7 @@ public class WorkspaceService {
     public WorkspaceResponse updateWorkspace(
             AuthenticatedPrincipal principal,
             UUID workspaceId,
-            UpdateWorkspaceRequest request
-    ) {
+            UpdateWorkspaceRequest request) {
         requireActiveUser(principal);
 
         Workspace workspace = findWorkspaceOrThrow(workspaceId);
@@ -159,27 +164,39 @@ public class WorkspaceService {
         WorkspaceRole role = parseRoleOrDeny(membership.getRole());
 
         if (!role.canEdit()) {
-            throw new AccessDeniedException("Only workspace OWNER or EDITOR can modify workspace details");
+            throw new AccessDeniedException(
+                    "Only workspace OWNER or EDITOR can modify workspace details");
         }
 
         workspace.setName(request.name().trim());
-        workspace.setDashboardId(blankToNull(request.dashboardId()));
+
+        String dashboardId = blankToNull(request.dashboardId());
+        if (dashboardId != null) {
+            workspace.setDashboardId(dashboardId);
+        }
+
         workspace.setClientSlug(blankToNull(request.clientSlug()));
+
         if (request.schemaVersion() != null) {
             workspace.setSchemaVersion(request.schemaVersion());
         }
+
         workspace.setUpdatedAt(LocalDateTime.now(ZoneOffset.UTC));
 
         try {
             Workspace saved = workspaceRepository.save(workspace);
             return WorkspaceResponse.from(saved, role.name());
+
         } catch (DataIntegrityViolationException ex) {
-            throw new ConflictException("Workspace update conflicts with an existing record");
+            throw new ConflictException(
+                    "Workspace update conflicts with an existing record");
         }
     }
 
     @Transactional
-    public void deleteWorkspace(AuthenticatedPrincipal principal, UUID workspaceId) {
+    public void deleteWorkspace(
+            AuthenticatedPrincipal principal,
+            UUID workspaceId) {
         requireActiveUser(principal);
 
         Workspace workspace = findWorkspaceOrThrow(workspaceId);
@@ -187,10 +204,10 @@ public class WorkspaceService {
         WorkspaceRole role = parseRoleOrDeny(membership.getRole());
 
         if (!role.canManage()) {
-            throw new AccessDeniedException("Only workspace OWNER can delete this workspace");
+            throw new AccessDeniedException(
+                    "Only workspace OWNER can delete this workspace");
         }
 
-        // Delete child rows in strict reverse foreign-key order without assuming ON DELETE CASCADE
         recoveryEventRepository.deleteAllByWorkspaceId(workspaceId);
         stateConflictRepository.deleteAllByWorkspaceId(workspaceId);
         syncOperationRepository.deleteAllByWorkspaceId(workspaceId);
@@ -203,11 +220,14 @@ public class WorkspaceService {
         if (principal == null || principal.userId() == null) {
             throw new UnauthorizedException("Authentication is required");
         }
+
         User user = userRepository.findById(principal.userId())
                 .orElseThrow(() -> new UnauthorizedException("Authenticated user not found"));
+
         if (!user.isActive()) {
             throw new UnauthorizedException("User account is inactive");
         }
+
         return user;
     }
 
@@ -217,19 +237,23 @@ public class WorkspaceService {
     }
 
     private WorkspaceMember findMembershipOrThrow(UUID workspaceId, UUID userId) {
-        return workspaceMemberRepository.findByWorkspaceIdAndUserId(workspaceId, userId)
-                .orElseThrow(() -> new AccessDeniedException("You do not have access to this workspace"));
+        return workspaceMemberRepository
+                .findByWorkspaceIdAndUserId(workspaceId, userId)
+                .orElseThrow(() -> new AccessDeniedException(
+                        "You do not have access to this workspace"));
     }
 
     private WorkspaceRole parseRoleOrDeny(String rawRole) {
         return WorkspaceRole.fromValue(rawRole)
-                .orElseThrow(() -> new AccessDeniedException("Invalid workspace membership role"));
+                .orElseThrow(() -> new AccessDeniedException(
+                        "Invalid workspace membership role"));
     }
 
     private static String blankToNull(String value) {
         if (value == null) {
             return null;
         }
+
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
     }

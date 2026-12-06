@@ -11,13 +11,26 @@ import {
     PublicOnlyRoute,
 } from './components/auth/ProtectedRoute'
 import { useAuthStore } from './store/authStore'
+import {
+    flushSyncQueue,
+    startAutoSyncListeners,
+} from './services/syncEngine'
 
 function App() {
     const bootstrapAuth = useAuthStore((state) => state.bootstrapAuth)
+    const isAuthenticated = useAuthStore((state) => state.isAuthenticated)
+    const isBootstrapping = useAuthStore((state) => state.isBootstrapping)
 
     useEffect(() => {
         void bootstrapAuth()
     }, [bootstrapAuth])
+
+    useEffect(() => {
+        if (!isAuthenticated || isBootstrapping) return
+        const stopListeners = startAutoSyncListeners()
+        void flushSyncQueue()
+        return stopListeners
+    }, [isAuthenticated, isBootstrapping])
 
     return (
         <ErrorBoundary>

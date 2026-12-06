@@ -4,8 +4,21 @@
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
   font-family: Inter, system-ui, sans-serif;
   background: #f8fafc;
+  overflow-x: clip;
+}
+
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+select:not(:disabled) {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid #4f46e5;
+  outline-offset: 2px;
 }

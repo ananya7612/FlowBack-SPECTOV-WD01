@@ -2,6 +2,19 @@ import { create } from 'zustand'
 import { authApi } from '../api/auth'
 import { ApiError, registerApiAuthBridge } from '../api/client'
 import type { AuthResponse, UserResponse } from '../api/types'
+import {
+    flushPendingStorageOperations,
+    getActiveStorageScope,
+    setActiveStorageScope,
+} from './indexedDbStorage'
+import { useWorkspaceStore, WORKSPACES_STORAGE_KEY } from './workspaceStore'
+import {
+    STATE_ENGINE_STORAGE_KEY,
+    useWorkspaceStateStore,
+} from './workspaceStateStore'
+import { SYNC_QUEUE_STORAGE_KEY, useSyncQueueStore } from './syncQueueStore'
+import { useStorageStatusStore } from './storageStatusStore'
+import { cancelAllScheduledWorkspaceSyncs } from '../services/syncEngine'
 
 export const AUTH_STORAGE_KEY = 'flowback-auth'
 
@@ -69,6 +82,7 @@ export interface AuthState {
     isAuthenticated: boolean
     isBootstrapping: boolean
     hasBootstrapped: boolean
+    authEpoch: number
     isSubmitting: boolean
     authError: string | null
     validationErrors: Record<string, string> | null
@@ -93,6 +107,24 @@ export interface AuthState {
 
 const initialPersisted = readPersistedAuth()
 
+function resetDomainStoresInMemory(): void {
+    useWorkspaceStore.getState().resetForAccountTransition()
+    useWorkspaceStateStore.getState().resetForAccountTransition()
+    useSyncQueueStore.getState().resetForAccountTransition()
+}
+
+async function prepareAuthenticatedStorageScope(userId: string): Promise<void> {
+    cancelAllScheduledWorkspaceSyncs()
+    await flushPendingStorageOperations()
+    setActiveStorageScope('user', userId)
+    resetDomainStoresInMemory()
+    await Promise.all([
+        useWorkspaceStore.persist.rehydrate(),
+        useWorkspaceStateStore.persist.rehydrate(),
+        useSyncQueueStore.persist.rehydrate(),
+    ])
+}
+
 export const useAuthStore = create<AuthState>()((set, get) => ({
     accessToken: initialPersisted?.accessToken ?? null,
     refreshToken: initialPersisted?.refreshToken ?? null,
@@ -103,11 +135,48 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
     ),
     isBootstrapping: Boolean(initialPersisted?.accessToken),
     hasBootstrapped: !initialPersisted?.accessToken,
+    authEpoch: 0,
     isSubmitting: false,
     authError: null,
     validationErrors: null,
 
     setSessionFromAuthResponse: (auth) => {
+        const previousUserId = get().user?.id ?? null
+        const userChanged =
+            previousUserId !== null && previousUserId !== auth.user.id
+        const scope = getActiveStorageScope()
+
+        const storageKeys = [
+            WORKSPACES_STORAGE_KEY,
+            STATE_ENGINE_STORAGE_KEY,
+            SYNC_QUEUE_STORAGE_KEY,
+        ]
+        const statusBefore = useStorageStatusStore.getState().byKey
+        const previouslyHydratedKeys = storageKeys.filter(
+            (key) => statusBefore[key]?.hasHydrated
+        )
+
+        if (userChanged) {
+            cancelAllScheduledWorkspaceSyncs()
+            const nextScope = setActiveStorageScope('user', auth.user.id)
+            resetDomainStoresInMemory()
+            for (const key of previouslyHydratedKeys) {
+                useStorageStatusStore
+                    .getState()
+                    .markHydrated(key, null, nextScope.epoch)
+            }
+        } else if (
+            scope.mode !== 'user' ||
+            scope.userId !== auth.user.id
+        ) {
+            const nextScope = setActiveStorageScope('user', auth.user.id)
+            for (const key of previouslyHydratedKeys) {
+                useStorageStatusStore
+                    .getState()
+                    .markHydrated(key, null, nextScope.epoch)
+            }
+        }
+
         const persisted: PersistedAuth = {
             accessToken: auth.accessToken,
             refreshToken: auth.refreshToken,
@@ -115,20 +184,24 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
             user: auth.user,
         }
         writePersistedAuth(persisted)
-        set({
+        set((state) => ({
             accessToken: auth.accessToken,
             refreshToken: auth.refreshToken,
             sessionId: auth.sessionId,
             user: auth.user,
             isAuthenticated: true,
+            authEpoch: userChanged ? state.authEpoch + 1 : state.authEpoch,
             authError: null,
             validationErrors: null,
-        })
+        }))
     },
 
     clearSession: () => {
+        cancelAllScheduledWorkspaceSyncs()
+        setActiveStorageScope('logged-out', null)
+        resetDomainStoresInMemory()
         writePersistedAuth(null)
-        set({
+        set((state) => ({
             accessToken: null,
             refreshToken: null,
             sessionId: null,
@@ -136,7 +209,8 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
             isAuthenticated: false,
             isBootstrapping: false,
             hasBootstrapped: true,
-        })
+            authEpoch: state.authEpoch + 1,
+        }))
     },
 
     clearError: () => {
@@ -151,6 +225,13 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
                 password,
                 deviceLabel: deviceLabel?.trim() || getDefaultDeviceLabel(),
             })
+            const transitionEpoch = get().authEpoch + 1
+            set({ authEpoch: transitionEpoch })
+            await prepareAuthenticatedStorageScope(response.user.id)
+            if (get().authEpoch !== transitionEpoch) {
+                set({ isSubmitting: false })
+                return response
+            }
             get().setSessionFromAuthResponse(response)
             set({
                 isSubmitting: false,
@@ -188,6 +269,13 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
                 password,
                 deviceLabel: getDefaultDeviceLabel(),
             })
+            const transitionEpoch = get().authEpoch + 1
+            set({ authEpoch: transitionEpoch })
+            await prepareAuthenticatedStorageScope(response.user.id)
+            if (get().authEpoch !== transitionEpoch) {
+                set({ isSubmitting: false })
+                return response
+            }
             get().setSessionFromAuthResponse(response)
             set({
                 isSubmitting: false,
@@ -232,12 +320,31 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
             return null
         }
 
+        const startedEpoch = get().authEpoch
+        const startedUserId = get().user?.id ?? null
+
         try {
             const response = await authApi.refresh({ refreshToken })
+            if (
+                get().authEpoch !== startedEpoch ||
+                (startedUserId !== null && response.user.id !== startedUserId)
+            ) {
+                return null
+            }
             get().setSessionFromAuthResponse(response)
             return response
         } catch (err) {
-            if (!(err instanceof ApiError && err.isNetworkError)) {
+            if (
+                get().authEpoch !== startedEpoch ||
+                (get().user?.id ?? null) !== startedUserId
+            ) {
+                return null
+            }
+            if (
+                err instanceof ApiError &&
+                !err.isNetworkError &&
+                (err.status === 401 || err.status === 403)
+            ) {
                 get().clearSession()
             }
             return null
@@ -254,9 +361,13 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
             return
         }
 
+        const startedEpoch = get().authEpoch
         set({ isBootstrapping: true })
         try {
             const user = await authApi.me()
+            if (get().authEpoch !== startedEpoch) {
+                return
+            }
             const current = get()
             if (current.accessToken && current.refreshToken) {
                 writePersistedAuth({
@@ -273,7 +384,13 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
                 hasBootstrapped: true,
             })
         } catch (err) {
-            if (err instanceof ApiError && err.isNetworkError) {
+            if (get().authEpoch !== startedEpoch) {
+                return
+            }
+            if (
+                err instanceof ApiError &&
+                (err.isNetworkError || err.status === 0 || err.status >= 500)
+            ) {
                 // Keep cached credentials so user retains offline local state access
                 set({
                     isAuthenticated: Boolean(get().user),
@@ -290,8 +407,16 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
 registerApiAuthBridge({
     getAccessToken: () => useAuthStore.getState().accessToken,
     getRefreshToken: () => useAuthStore.getState().refreshToken,
+    getAuthContextKey: () => {
+        const state = useAuthStore.getState()
+        return `${state.authEpoch}:${state.user?.id ?? ''}`
+    },
     onTokensRefreshed: (auth) => {
-        useAuthStore.getState().setSessionFromAuthResponse(auth)
+        const current = useAuthStore.getState()
+        if (!current.isAuthenticated || current.user?.id !== auth.user.id) {
+            return
+        }
+        current.setSessionFromAuthResponse(auth)
     },
     onSessionExpired: () => {
         useAuthStore.getState().clearSession()

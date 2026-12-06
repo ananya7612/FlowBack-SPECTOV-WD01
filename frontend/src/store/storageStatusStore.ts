@@ -1,3 +1,4 @@
+
 import { create } from 'zustand'
 
 export type PersistenceStatus = 'idle' | 'saving' | 'saved' | 'error'
@@ -18,7 +19,14 @@ const DEFAULT_KEY_STATUS: KeyStorageStatus = {
 
 interface StorageStatusState {
     byKey: Record<string, KeyStorageStatus | undefined>
-    markHydrated: (key: string, error?: string | null) => void
+    scopeEpoch: number
+
+    beginScopeTransition: (epoch: number) => void
+    markHydrated: (
+        key: string,
+        error?: string | null,
+        scopeEpoch?: number
+    ) => void
     markWriteStart: (key: string) => void
     markWriteSuccess: (key: string) => void
     markError: (key: string, message: string) => void
@@ -34,10 +42,25 @@ function getKeyStatus(
 
 export const useStorageStatusStore = create<StorageStatusState>((set) => ({
     byKey: {},
+    scopeEpoch: 0,
 
-    markHydrated: (key, error = null) =>
+    beginScopeTransition: (epoch) =>
+        set(() => ({
+            scopeEpoch: epoch,
+            byKey: {},
+        })),
+
+    markHydrated: (key, error = null, scopeEpoch) =>
         set((state) => {
+            if (
+                scopeEpoch !== undefined &&
+                scopeEpoch !== state.scopeEpoch
+            ) {
+                return state
+            }
+
             const current = getKeyStatus(state.byKey, key)
+
             return {
                 byKey: {
                     ...state.byKey,
@@ -54,6 +77,7 @@ export const useStorageStatusStore = create<StorageStatusState>((set) => ({
     markWriteStart: (key) =>
         set((state) => {
             const current = getKeyStatus(state.byKey, key)
+
             return {
                 byKey: {
                     ...state.byKey,
@@ -69,6 +93,7 @@ export const useStorageStatusStore = create<StorageStatusState>((set) => ({
     markWriteSuccess: (key) =>
         set((state) => {
             const current = getKeyStatus(state.byKey, key)
+
             return {
                 byKey: {
                     ...state.byKey,
@@ -85,6 +110,7 @@ export const useStorageStatusStore = create<StorageStatusState>((set) => ({
     markError: (key, message) =>
         set((state) => {
             const current = getKeyStatus(state.byKey, key)
+
             return {
                 byKey: {
                     ...state.byKey,

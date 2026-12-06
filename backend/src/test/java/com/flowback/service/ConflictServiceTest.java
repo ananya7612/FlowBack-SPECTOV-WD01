@@ -282,6 +282,100 @@ class ConflictServiceTest {
         )).isInstanceOf(AccessDeniedException.class);
     }
 
+    @Test
+    void rejectsCrossAccountNonMembersOnListGetAndResolve() {
+        User outsider = activeUser();
+        outsider.setId(UUID.randomUUID());
+        outsider.setEmail("outsider@example.com");
+        AuthenticatedPrincipal outsiderPrincipal = new AuthenticatedPrincipal(outsider.getId(), UUID.randomUUID());
+        UUID conflictId = UUID.randomUUID();
+
+        when(userRepository.findById(outsider.getId())).thenReturn(Optional.of(outsider));
+        when(workspaceRepository.existsById(workspace.getId())).thenReturn(true);
+        when(workspaceRepository.findByIdForUpdate(workspace.getId())).thenReturn(Optional.of(workspace));
+        when(workspaceMemberRepository.findByWorkspaceIdAndUserId(workspace.getId(), outsider.getId()))
+                .thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> conflictService.listConflicts(outsiderPrincipal, workspace.getId(), "OPEN", 0, 20))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> conflictService.getConflict(outsiderPrincipal, workspace.getId(), conflictId))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> conflictService.resolveConflict(
+                outsiderPrincipal,
+                workspace.getId(),
+                conflictId,
+                new ResolveConflictRequest(ConflictResolutionStrategy.KEEP_SERVER, null, null)
+        )).isInstanceOf(AccessDeniedException.class);
+    }
+
+    @Test
+    void resolvesKeepServerUsingCurrentHeadSnapshotWhenServerAdvancedBeyondConflict() {
+        Workspace advancedWorkspace = workspace(3);
+        advancedWorkspace.setId(workspace.getId());
+        WorkspaceSnapshot headSnapshot = snapshot(advancedWorkspace, actor, 3, "{\"notes\":\"Server v3\"}");
+
+        StateConflict conflict = openConflict(advancedWorkspace, serverSnapshot, "{\"notes\":\"Client\"}");
+        conflict.setServerVersion(2);
+
+        when(workspaceRepository.findByIdForUpdate(advancedWorkspace.getId())).thenReturn(Optional.of(advancedWorkspace));
+        when(workspaceMemberRepository.findByWorkspaceIdAndUserId(advancedWorkspace.getId(), actor.getId()))
+                .thenReturn(Optional.of(member(advancedWorkspace, actor, WorkspaceRole.OWNER)));
+        when(stateConflictRepository.findByIdAndWorkspaceIdForUpdate(conflict.getId(), advancedWorkspace.getId()))
+                .thenReturn(Optional.of(conflict));
+        when(workspaceSnapshotRepository.findByWorkspaceIdAndServerVersion(advancedWorkspace.getId(), 3))
+                .thenReturn(Optional.of(headSnapshot));
+        when(stateConflictRepository.save(any(StateConflict.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        ConflictResponse resolved = conflictService.resolveConflict(
+                principal,
+                advancedWorkspace.getId(),
+                conflict.getId(),
+                new ResolveConflictRequest(ConflictResolutionStrategy.KEEP_SERVER, null, null)
+        );
+
+        assertThat(resolved.status()).isEqualTo(ConflictStatus.RESOLVED.name());
+        assertThat(resolved.resolutionStrategy()).isEqualTo("KEEP_SERVER");
+        assertThat(resolved.resolvedSnapshotId()).isEqualTo(headSnapshot.getId());
+        verify(workspaceSnapshotRepository, never()).save(any());
+        verify(recoveryEventService).recordEvent(
+                eq(advancedWorkspace),
+                eq(actor),
+                eq(session),
+                eq(RecoveryEventType.CONFLICT_RESOLVED),
+                eq(serverSnapshot),
+                eq(headSnapshot),
+                any(),
+                any()
+        );
+    }
+
+    @Test
+    void resolvesKeepServerWhenWorkspaceIsAtVersionZeroWithNullServerSnapshot() {
+        Workspace emptyWorkspace = workspace(0);
+        StateConflict conflict = openConflict(emptyWorkspace, null, "{\"notes\":\"Client\"}");
+        conflict.setBaseServerVersion(1);
+        conflict.setServerVersion(0);
+
+        when(workspaceRepository.findByIdForUpdate(emptyWorkspace.getId())).thenReturn(Optional.of(emptyWorkspace));
+        when(workspaceMemberRepository.findByWorkspaceIdAndUserId(emptyWorkspace.getId(), actor.getId()))
+                .thenReturn(Optional.of(member(emptyWorkspace, actor, WorkspaceRole.OWNER)));
+        when(stateConflictRepository.findByIdAndWorkspaceIdForUpdate(conflict.getId(), emptyWorkspace.getId()))
+                .thenReturn(Optional.of(conflict));
+        when(stateConflictRepository.save(any(StateConflict.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        ConflictResponse resolved = conflictService.resolveConflict(
+                principal,
+                emptyWorkspace.getId(),
+                conflict.getId(),
+                new ResolveConflictRequest(ConflictResolutionStrategy.KEEP_SERVER, null, null)
+        );
+
+        assertThat(resolved.status()).isEqualTo(ConflictStatus.RESOLVED.name());
+        assertThat(resolved.resolutionStrategy()).isEqualTo("KEEP_SERVER");
+        assertThat(resolved.resolvedSnapshotId()).isNull();
+        verify(workspaceSnapshotRepository, never()).save(any());
+    }
+
     private User activeUser() {
         User user = new User();
         user.setId(UUID.randomUUID());

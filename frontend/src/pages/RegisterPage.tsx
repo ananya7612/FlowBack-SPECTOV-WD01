@@ -48,17 +48,17 @@ function RegisterPage() {
     const displayError = localError ?? authError
 
     return (
-        <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
+        <main className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
             <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
                 <div className="mb-8 flex items-center gap-3">
                     <div className="rounded-xl bg-indigo-600 p-2.5 text-white">
-                        <RotateCcw size={22} />
+                        <RotateCcw size={22} aria-hidden="true" />
                     </div>
                     <div>
                         <h1 className="text-xl font-bold text-slate-900">
                             FlowBack
                         </h1>
-                        <p className="text-xs text-slate-500">
+                        <p className="text-xs text-slate-600">
                             Never lose your place.
                         </p>
                     </div>
@@ -67,16 +67,21 @@ function RegisterPage() {
                 <h2 className="text-2xl font-bold text-slate-900">
                     Create account
                 </h2>
-                <p className="mt-1 text-sm text-slate-500">
+                <p className="mt-1 text-sm text-slate-600">
                     Start syncing workspaces and snapshots across devices.
                 </p>
 
                 {displayError && (
                     <div
+                        id="register-form-error"
                         role="alert"
                         className="mt-5 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
                     >
-                        <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+                        <AlertTriangle
+                            size={16}
+                            className="mt-0.5 shrink-0"
+                            aria-hidden="true"
+                        />
                         <span>{displayError}</span>
                     </div>
                 )}
@@ -92,7 +97,8 @@ function RegisterPage() {
                         <div className="relative">
                             <User
                                 size={16}
-                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                                aria-hidden="true"
+                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500"
                             />
                             <input
                                 id="register-display-name"
@@ -103,11 +109,26 @@ function RegisterPage() {
                                 value={displayName}
                                 onChange={(e) => setDisplayName(e.target.value)}
                                 placeholder="Alex Morgan"
-                                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-indigo-500"
+                                aria-invalid={Boolean(
+                                    validationErrors?.displayName ||
+                                        displayError
+                                )}
+                                aria-describedby={
+                                    validationErrors?.displayName
+                                        ? 'register-display-name-error'
+                                        : displayError
+                                          ? 'register-form-error'
+                                          : undefined
+                                }
+                                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                             />
                         </div>
                         {validationErrors?.displayName && (
-                            <p className="mt-1 text-xs text-red-600">
+                            <p
+                                id="register-display-name-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-700"
+                            >
                                 {validationErrors.displayName}
                             </p>
                         )}
@@ -123,7 +144,8 @@ function RegisterPage() {
                         <div className="relative">
                             <Mail
                                 size={16}
-                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                                aria-hidden="true"
+                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500"
                             />
                             <input
                                 id="register-email"
@@ -134,11 +156,25 @@ function RegisterPage() {
                                 value={email}
                                 onChange={(e) => setEmail(e.target.value)}
                                 placeholder="you@example.com"
-                                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-indigo-500"
+                                aria-invalid={Boolean(
+                                    validationErrors?.email || displayError
+                                )}
+                                aria-describedby={
+                                    validationErrors?.email
+                                        ? 'register-email-error'
+                                        : displayError
+                                          ? 'register-form-error'
+                                          : undefined
+                                }
+                                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                             />
                         </div>
                         {validationErrors?.email && (
-                            <p className="mt-1 text-xs text-red-600">
+                            <p
+                                id="register-email-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-700"
+                            >
                                 {validationErrors.email}
                             </p>
                         )}
@@ -154,7 +190,8 @@ function RegisterPage() {
                         <div className="relative">
                             <Lock
                                 size={16}
-                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                                aria-hidden="true"
+                                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500"
                             />
                             <input
                                 id="register-password"
@@ -166,11 +203,25 @@ function RegisterPage() {
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
                                 placeholder="At least 8 characters"
-                                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-indigo-500"
+                                aria-invalid={Boolean(
+                                    validationErrors?.password || displayError
+                                )}
+                                aria-describedby={
+                                    validationErrors?.password
+                                        ? 'register-password-error'
+                                        : displayError
+                                          ? 'register-form-error'
+                                          : undefined
+                                }
+                                className="w-full rounded-lg border border-slate-300 py-2.5 pl-9 pr-3 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                             />
                         </div>
                         {validationErrors?.password && (
-                            <p className="mt-1 text-xs text-red-600">
+                            <p
+                                id="register-password-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-700"
+                            >
                                 {validationErrors.password}
                             </p>
                         )}
@@ -187,17 +238,17 @@ function RegisterPage() {
                     </button>
                 </form>
 
-                <p className="mt-6 text-center text-sm text-slate-500">
+                <p className="mt-6 text-center text-sm text-slate-600">
                     Already have an account?{' '}
                     <Link
                         to="/login"
-                        className="font-medium text-indigo-600 hover:text-indigo-700"
+                        className="font-medium text-indigo-700 hover:text-indigo-800"
                     >
                         Sign in
                     </Link>
                 </p>
             </div>
-        </div>
+        </main>
     )
 }
 

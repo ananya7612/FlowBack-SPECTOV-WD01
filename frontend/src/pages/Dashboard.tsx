@@ -19,7 +19,9 @@ import ActivityTimeline from '../components/dashboard/ActivityTimeline'
 import SyncStatus, {
     type SyncIndicatorStatus,
 } from '../components/common/SyncStatus'
+import { ModalDialog } from '../components/common/ModalDialog'
 import {
+    CLIENT_SLUG_MAX_LENGTH,
     useWorkspaceStore,
     WORKSPACES_STORAGE_KEY,
 } from '../store/workspaceStore'
@@ -32,6 +34,11 @@ import {
     useStorageStatusStore,
 } from '../store/storageStatusStore'
 import { useAuthStore } from '../store/authStore'
+import {
+    SYNC_QUEUE_STORAGE_KEY,
+    useSyncQueueStore,
+} from '../store/syncQueueStore'
+import { flushSyncQueue } from '../services/syncEngine'
 
 const PAGE_SIZE = 12
 
@@ -58,13 +65,26 @@ function Dashboard() {
     const stateEngineStatus = useStorageStatusStore((state) =>
         selectKeyStatus(state, STATE_ENGINE_STORAGE_KEY)
     )
+    const syncQueueStatus = useStorageStatusStore((state) =>
+        selectKeyStatus(state, SYNC_QUEUE_STORAGE_KEY)
+    )
 
     const snapshots = useWorkspaceStateStore((state) => state.snapshots)
+    const sessions = useWorkspaceStateStore((state) => state.sessions)
     const recoveryCount = useWorkspaceStateStore(
         (state) => state.recoveryCount
     )
 
+    const queueItems = useSyncQueueStore((state) => state.items)
+    const conflictsByWorkspace = useSyncQueueStore(
+        (state) => state.conflictsByWorkspace
+    )
+    const isProcessingQueue = useSyncQueueStore((state) => state.isProcessing)
+    const isOnline = useSyncQueueStore((state) => state.isOnline)
+    const lastSyncError = useSyncQueueStore((state) => state.lastSyncError)
+
     const [showModal, setShowModal] = useState(false)
+    const [isMobileNavOpen, setIsMobileNavOpen] = useState(false)
     const [name, setName] = useState('')
     const [description, setDescription] = useState('')
     const [clientSlug, setClientSlug] = useState('')
@@ -76,12 +96,20 @@ function Dashboard() {
 
     useEffect(() => {
         if (!isAuthenticated) return
-        void fetchWorkspaces(page, PAGE_SIZE)
-    }, [isAuthenticated, page, fetchWorkspaces])
+        void (async () => {
+            if (isOnline) {
+                await flushSyncQueue()
+            }
+            await fetchWorkspaces(page, PAGE_SIZE)
+        })()
+    }, [isAuthenticated, page, isOnline, fetchWorkspaces])
 
     const workspacesHydrated = workspacesStatus.hasHydrated
     const stateHydrated = stateEngineStatus.hasHydrated
-    const storageError = workspacesStatus.error ?? stateEngineStatus.error
+    const storageError =
+        workspacesStatus.error ??
+        stateEngineStatus.error ??
+        syncQueueStatus.error
 
     const visibleWorkspaces = searchQuery.trim()
         ? workspaces.filter((workspace) => {
@@ -103,13 +131,60 @@ function Dashboard() {
           ? `${workspaces.length - demoCount} user · ${demoCount} demo`
           : 'Total workspaces'
 
-    const pendingSnapshotsCount = snapshots.filter(
-        (snapshot) => snapshot.syncStatus === 'pending'
+    const queuedSnapshotIds = new Set(
+        queueItems
+            .filter((item) => item.type === 'CREATE_SNAPSHOT' && item.snapshotId)
+            .map((item) => item.snapshotId as string)
+    )
+    const queuedWorkspaceCreateIds = new Set(
+        queueItems
+            .filter((item) => item.type === 'CREATE_WORKSPACE')
+            .map((item) => item.workspaceId)
+    )
+    const queuedStateWorkspaceIds = new Set(
+        queueItems
+            .filter((item) => item.type === 'SYNC_STATE')
+            .map((item) => item.workspaceId)
+    )
+
+    const unqueuedPendingSnapshots = snapshots.filter(
+        (snapshot) =>
+            snapshot.syncStatus === 'pending' &&
+            !queuedSnapshotIds.has(snapshot.id)
     ).length
-    const pendingWorkspacesCount = workspaces.filter(
-        (workspace) => workspace.syncStatus === 'pending'
+    const unqueuedPendingWorkspaces = workspaces.filter(
+        (workspace) =>
+            workspace.syncStatus === 'pending' &&
+            !queuedWorkspaceCreateIds.has(workspace.id)
     ).length
-    const totalPending = pendingSnapshotsCount + pendingWorkspacesCount
+    const unqueuedDirtySessions = Object.entries(sessions).filter(
+        ([wsId, session]) =>
+            session?.dirty === true && !queuedStateWorkspaceIds.has(wsId)
+    ).length
+
+    const totalPending =
+        queueItems.length +
+        unqueuedPendingSnapshots +
+        unqueuedPendingWorkspaces +
+        unqueuedDirtySessions
+
+    const totalConflicts = Object.values(conflictsByWorkspace).reduce(
+        (count, list) => count + (list?.length ?? 0),
+        0
+    )
+
+    const pendingWorkspaceIds = new Set<string>([
+        ...queueItems.map((item) => item.workspaceId),
+        ...workspaces
+            .filter((w) => w.syncStatus === 'pending')
+            .map((w) => w.id),
+        ...snapshots
+            .filter((s) => s.syncStatus === 'pending')
+            .map((s) => s.workspaceId),
+        ...Object.entries(sessions)
+            .filter(([, session]) => session?.dirty === true)
+            .map(([wsId]) => wsId),
+    ])
 
     let syncBadgeStatus: SyncIndicatorStatus = 'local'
     let syncBadgeMessage: string | undefined
@@ -117,12 +192,24 @@ function Dashboard() {
     if (storageError) {
         syncBadgeStatus = 'error'
     } else if (isAuthenticated) {
-        if (isLoadingRemote) {
+        if (totalConflicts > 0) {
+            syncBadgeStatus = 'error'
+            syncBadgeMessage = `${totalConflicts} sync conflict${totalConflicts === 1 ? '' : 's'} require resolution`
+        } else if (isProcessingQueue || isLoadingRemote) {
             syncBadgeStatus = 'syncing'
             syncBadgeMessage = 'Syncing with FlowBack server...'
-        } else if (remoteError) {
+        } else if (!isOnline) {
+            syncBadgeStatus = totalPending > 0 ? 'pending' : 'local'
+            syncBadgeMessage =
+                totalPending > 0
+                    ? `Offline — ${totalPending} change${totalPending === 1 ? '' : 's'} queued in IndexedDB`
+                    : 'Offline — changes will queue locally in IndexedDB'
+        } else if (remoteError || lastSyncError) {
             syncBadgeStatus = 'pending'
-            syncBadgeMessage = 'Server unreachable — using local IndexedDB cache'
+            syncBadgeMessage =
+                totalPending > 0
+                    ? `Server unreachable — ${totalPending} change${totalPending === 1 ? '' : 's'} queued in IndexedDB`
+                    : 'Server unreachable — using local IndexedDB cache'
         } else if (totalPending > 0) {
             syncBadgeStatus = 'pending'
             syncBadgeMessage = `${totalPending} local change${totalPending === 1 ? '' : 's'} pending sync`
@@ -143,6 +230,14 @@ function Dashboard() {
 
         if (!name.trim()) {
             setCreateError('Workspace name is required.')
+            return
+        }
+
+        const trimmedSlug = clientSlug.trim()
+        if (trimmedSlug.length > CLIENT_SLUG_MAX_LENGTH) {
+            setCreateError(
+                `Client slug must not exceed ${CLIENT_SLUG_MAX_LENGTH} characters.`
+            )
             return
         }
 
@@ -188,16 +283,20 @@ function Dashboard() {
             : workspaces.length
 
     return (
-        <div className="flex min-h-screen bg-slate-50">
-            <Sidebar />
+        <div className="flex min-h-screen overflow-x-hidden bg-slate-50">
+            <Sidebar
+                mobileOpen={isMobileNavOpen}
+                onMobileClose={() => setIsMobileNavOpen(false)}
+            />
 
             <main className="min-w-0 flex-1">
                 <Topbar
                     searchQuery={searchQuery}
                     onSearchChange={setSearchQuery}
+                    onOpenMobileMenu={() => setIsMobileNavOpen(true)}
                 />
 
-                <div className="space-y-8 p-6 lg:p-8">
+                <div className="space-y-8 p-4 sm:p-6 lg:p-8">
                     <section
                         id="overview-section"
                         className="flex flex-wrap items-center justify-between gap-4"
@@ -206,25 +305,54 @@ function Dashboard() {
                             <h1 className="text-2xl font-bold text-slate-900">
                                 Dashboard Overview
                             </h1>
-                            <p className="mt-1 text-sm text-slate-500">
+                            <p className="mt-1 text-sm text-slate-600">
                                 Manage your workspaces and recovery activity.
                             </p>
                         </div>
 
-                        <div className="flex items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-3">
+                            {isAuthenticated && totalPending > 0 && (
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        void flushSyncQueue().then(() =>
+                                            fetchWorkspaces(page, PAGE_SIZE)
+                                        )
+                                    }
+                                    disabled={isProcessingQueue || !isOnline}
+                                    className="flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-sm font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+                                >
+                                    <CloudUpload size={16} />
+                                    {isProcessingQueue
+                                        ? 'Syncing...'
+                                        : 'Sync Now'}
+                                </button>
+                            )}
+
                             {isAuthenticated && (
                                 <button
                                     type="button"
                                     onClick={() =>
-                                        void fetchWorkspaces(page, PAGE_SIZE)
+                                        void (async () => {
+                                            if (isOnline) {
+                                                await flushSyncQueue()
+                                            }
+                                            await fetchWorkspaces(
+                                                page,
+                                                PAGE_SIZE
+                                            )
+                                        })()
                                     }
-                                    disabled={isLoadingRemote}
+                                    disabled={
+                                        isLoadingRemote || isProcessingQueue
+                                    }
                                     className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                                 >
                                     <RefreshCw
                                         size={16}
                                         className={
-                                            isLoadingRemote
+                                            isLoadingRemote ||
+                                            isProcessingQueue
                                                 ? 'animate-spin'
                                                 : ''
                                         }
@@ -308,6 +436,18 @@ function Dashboard() {
                         status={syncBadgeStatus}
                         message={syncBadgeMessage}
                     />
+
+                    {!isAuthenticated && demoCount > 0 && (
+                        <div
+                            role="note"
+                            className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-sm text-indigo-900"
+                        >
+                            <span className="font-semibold">Demo Mode:</span>{' '}
+                            Demo-badged workspaces use sample analytics data and
+                            persist notes, scroll positions, and snapshots
+                            locally in IndexedDB.
+                        </div>
+                    )}
 
                     <section>
                         <h2 className="mb-4 text-lg font-semibold text-slate-900">
@@ -432,6 +572,13 @@ function Dashboard() {
                                     <WorkspaceCard
                                         key={workspace.id}
                                         workspace={workspace}
+                                        hasPendingSync={pendingWorkspaceIds.has(
+                                            workspace.id
+                                        )}
+                                        openConflictCount={
+                                            conflictsByWorkspace[workspace.id]
+                                                ?.length ?? 0
+                                        }
                                         onClick={() =>
                                             navigate(
                                                 `/workspace/${workspace.id}`
@@ -444,12 +591,16 @@ function Dashboard() {
                     </section>
 
                     <section
-                        id="recovery-section"
                         className="grid gap-6 lg:grid-cols-2"
                     >
-                        <ActivityTimeline />
+                        <div id="activity-section">
+                            <ActivityTimeline />
+                        </div>
 
-                        <div className="rounded-xl border border-slate-200 bg-white p-6">
+                        <div
+                            id="recovery-section"
+                            className="rounded-xl border border-slate-200 bg-white p-6"
+                        >
                             <h2 className="font-semibold text-slate-900">
                                 Recovery Center
                             </h2>
@@ -476,7 +627,7 @@ function Dashboard() {
                                                         snapshot.workspaceId
                                                     ) ?? 'Workspace'}
                                                 </p>
-                                                <p className="text-xs text-slate-400">
+                                                <p className="text-xs text-slate-500">
                                                     {snapshot.reason ===
                                                     'pre-restore'
                                                         ? 'Safety backup'
@@ -496,7 +647,7 @@ function Dashboard() {
                                                         `/workspace/${snapshot.workspaceId}`
                                                     )
                                                 }
-                                                className="shrink-0 rounded-md border border-indigo-200 px-3 py-1.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50"
+                                                className="shrink-0 rounded-md border border-indigo-200 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
                                             >
                                                 Open
                                             </button>
@@ -509,99 +660,122 @@ function Dashboard() {
                 </div>
             </main>
 
-            {showModal && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
-                    <form
-                        onSubmit={handleCreate}
-                        className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl"
+            <ModalDialog
+                isOpen={showModal}
+                onClose={() => setShowModal(false)}
+                titleId="create-workspace-modal-title"
+                disableClose={isCreating}
+            >
+                <form onSubmit={handleCreate}>
+                    <div className="mb-6 flex items-center justify-between">
+                        <h2
+                            id="create-workspace-modal-title"
+                            className="text-xl font-bold text-slate-900"
+                        >
+                            Create Workspace
+                        </h2>
+                        <button
+                            type="button"
+                            aria-label="Close modal"
+                            onClick={() => setShowModal(false)}
+                            className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                        >
+                            <X size={21} />
+                        </button>
+                    </div>
+
+                    {createError && (
+                        <div
+                            id="create-workspace-error"
+                            role="alert"
+                            className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+                        >
+                            {createError}
+                        </div>
+                    )}
+
+                    <label
+                        htmlFor="create-workspace-name"
+                        className="mb-2 block text-sm font-medium text-slate-700"
                     >
-                        <div className="mb-6 flex items-center justify-between">
-                            <h2 className="text-xl font-bold text-slate-900">
-                                Create Workspace
-                            </h2>
-                            <button
-                                type="button"
-                                aria-label="Close modal"
-                                onClick={() => setShowModal(false)}
+                        Workspace name
+                    </label>
+                    <input
+                        id="create-workspace-name"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="e.g. Annual Sales Report"
+                        required
+                        maxLength={80}
+                        aria-invalid={Boolean(createError)}
+                        aria-describedby={
+                            createError ? 'create-workspace-error' : undefined
+                        }
+                        className="mb-4 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                    />
+
+                    <label
+                        htmlFor="create-workspace-description"
+                        className="mb-2 block text-sm font-medium text-slate-700"
+                    >
+                        Description
+                    </label>
+                    <textarea
+                        id="create-workspace-description"
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                        placeholder="Describe your workspace..."
+                        maxLength={250}
+                        rows={3}
+                        className="mb-4 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                    />
+
+                    {isAuthenticated && (
+                        <>
+                            <label
+                                htmlFor="create-client-slug"
+                                className="mb-2 block text-sm font-medium text-slate-700"
                             >
-                                <X size={21} />
-                            </button>
-                        </div>
+                                Client slug{' '}
+                                <span className="font-normal text-slate-500">
+                                    (optional)
+                                </span>
+                            </label>
+                            <input
+                                id="create-client-slug"
+                                value={clientSlug}
+                                onChange={(e) => setClientSlug(e.target.value)}
+                                placeholder="e.g. annual-sales-report"
+                                maxLength={CLIENT_SLUG_MAX_LENGTH}
+                                aria-invalid={Boolean(createError)}
+                                aria-describedby={
+                                    createError
+                                        ? 'create-workspace-error'
+                                        : undefined
+                                }
+                                className="mb-6 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                            />
+                        </>
+                    )}
 
-                        {createError && (
-                            <div
-                                role="alert"
-                                className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
-                            >
-                                {createError}
-                            </div>
-                        )}
-
-                        <label className="mb-2 block text-sm font-medium">
-                            Workspace name
-                        </label>
-                        <input
-                            value={name}
-                            onChange={(e) => setName(e.target.value)}
-                            placeholder="e.g. Annual Sales Report"
-                            required
-                            maxLength={80}
-                            className="mb-4 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-indigo-500"
-                        />
-
-                        <label className="mb-2 block text-sm font-medium">
-                            Description
-                        </label>
-                        <textarea
-                            value={description}
-                            onChange={(e) => setDescription(e.target.value)}
-                            placeholder="Describe your workspace..."
-                            maxLength={250}
-                            rows={3}
-                            className="mb-4 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-indigo-500"
-                        />
-
-                        {isAuthenticated && (
-                            <>
-                                <label className="mb-2 block text-sm font-medium">
-                                    Client slug{' '}
-                                    <span className="font-normal text-slate-400">
-                                        (optional)
-                                    </span>
-                                </label>
-                                <input
-                                    value={clientSlug}
-                                    onChange={(e) =>
-                                        setClientSlug(e.target.value)
-                                    }
-                                    placeholder="e.g. annual-sales-report"
-                                    maxLength={120}
-                                    className="mb-6 w-full rounded-lg border border-slate-300 px-3 py-2 outline-none focus:border-indigo-500"
-                                />
-                            </>
-                        )}
-
-                        <div className="flex justify-end gap-3">
-                            <button
-                                type="button"
-                                onClick={() => setShowModal(false)}
-                                className="rounded-lg border px-4 py-2 text-sm"
-                            >
-                                Cancel
-                            </button>
-                            <button
-                                type="submit"
-                                disabled={isCreating}
-                                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
-                            >
-                                {isCreating
-                                    ? 'Creating...'
-                                    : 'Create Workspace'}
-                            </button>
-                        </div>
-                    </form>
-                </div>
-            )}
+                    <div className="flex justify-end gap-3">
+                        <button
+                            type="button"
+                            onClick={() => setShowModal(false)}
+                            className="rounded-lg border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            disabled={isCreating}
+                            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
+                        >
+                            {isCreating ? 'Creating...' : 'Create Workspace'}
+                        </button>
+                    </div>
+                </form>
+            </ModalDialog>
         </div>
     )
 }

@@ -3,8 +3,11 @@ import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import WorkspacePage from './WorkspacePage'
 import Dashboard from './Dashboard'
+import LoginPage from './LoginPage'
 import NotFound from './NotFound'
 import ErrorBoundary from '../components/common/ErrorBoundary'
+import { useAuthStore } from '../store/authStore'
+import { useSyncQueueStore } from '../store/syncQueueStore'
 import {
     useWorkspaceStore,
     WORKSPACES_STORAGE_KEY,
@@ -18,6 +21,19 @@ import { useStorageStatusStore } from '../store/storageStatusStore'
 describe('Dashboard and WorkspacePage integration', () => {
     beforeEach(() => {
         vi.mocked(window.scrollTo).mockClear()
+        useAuthStore.setState({
+            accessToken: null,
+            refreshToken: null,
+            sessionId: null,
+            user: null,
+            isAuthenticated: false,
+            isBootstrapping: false,
+            hasBootstrapped: true,
+            isSubmitting: false,
+            authError: null,
+            validationErrors: null,
+        })
+        useSyncQueueStore.getState().resetForTests()
 
         useWorkspaceStore.setState({
             workspaces: [
@@ -248,5 +264,218 @@ describe('Dashboard and WorkspacePage integration', () => {
         expect(screen.getByText(/something went wrong/i)).toBeInTheDocument()
         expect(screen.getByText('Test render failure')).toBeInTheDocument()
         consoleErrorSpy.mockRestore()
+    })
+
+    it('opens and closes mobile navigation drawer via menu button, Escape, and nav selection', () => {
+        render(
+            <MemoryRouter initialEntries={['/']}>
+                <Routes>
+                    <Route path="/" element={<Dashboard />} />
+                </Routes>
+            </MemoryRouter>
+        )
+
+        expect(
+            screen.queryByRole('dialog', { name: /mobile navigation/i })
+        ).not.toBeInTheDocument()
+
+        const menuButton = screen.getByRole('button', {
+            name: /open navigation menu/i,
+        })
+        fireEvent.click(menuButton)
+
+        const drawer = screen.getByRole('dialog', {
+            name: /mobile navigation/i,
+        })
+        expect(drawer).toHaveAttribute('aria-modal', 'true')
+
+        // Escape closes the mobile drawer
+        fireEvent.keyDown(document, { key: 'Escape' })
+        expect(
+            screen.queryByRole('dialog', { name: /mobile navigation/i })
+        ).not.toBeInTheDocument()
+
+        // Reopen and click a navigation item inside the drawer -> closes drawer
+        fireEvent.click(menuButton)
+        const drawerAgain = screen.getByRole('dialog', {
+            name: /mobile navigation/i,
+        })
+        const workspacesNavBtn = drawerAgain.querySelector('nav button')
+        expect(workspacesNavBtn).not.toBeNull()
+        fireEvent.click(workspacesNavBtn!)
+        expect(
+            screen.queryByRole('dialog', { name: /mobile navigation/i })
+        ).not.toBeInTheDocument()
+
+        expect(
+            screen.getByLabelText('Search workspaces mobile')
+        ).toBeInTheDocument()
+    })
+
+    it('opens live Notifications popover with clean state and actionable conflict alerts', async () => {
+        render(
+            <MemoryRouter initialEntries={['/']}>
+                <Routes>
+                    <Route path="/" element={<Dashboard />} />
+                    <Route
+                        path="/workspace/:id"
+                        element={<div>Conflict Workspace Target</div>}
+                    />
+                </Routes>
+            </MemoryRouter>
+        )
+
+        const bell = screen.getByRole('button', { name: /^notifications$/i })
+        fireEvent.click(bell)
+        expect(
+            screen.getByText(/all caught up — no pending sync or storage alerts/i)
+        ).toBeInTheDocument()
+
+        fireEvent.keyDown(document, { key: 'Escape' })
+        expect(
+            screen.queryByRole('region', { name: /notifications panel/i })
+        ).not.toBeInTheDocument()
+
+        // Simulate authenticated state with an open conflict alert
+        act(() => {
+            useAuthStore.setState({
+                isAuthenticated: true,
+                user: {
+                    id: 'u-notif-1',
+                    email: 'analyst@flowback.dev',
+                    displayName: 'Analyst',
+                    active: true,
+                    createdAt: '2026-12-01T00:00:00',
+                    updatedAt: '2026-12-01T00:00:00',
+                },
+            })
+            useSyncQueueStore.getState().setConflicts('ws-test-1', [
+                {
+                    id: 'conf-notif-1',
+                    workspaceId: 'ws-test-1',
+                    syncOperationId: 'op-1',
+                    baseServerVersion: 1,
+                    serverVersion: 2,
+                    serverSnapshotId: 'snap-2',
+                    serverSnapshotJson: { period: '6', notes: 'Server', scrollY: 0 },
+                    clientSnapshotJson: { period: '6', notes: 'Client', scrollY: 0 },
+                    status: 'OPEN',
+                    resolutionStrategy: null,
+                    resolvedSnapshotId: null,
+                    resolvedByUserId: null,
+                    createdAt: '2026-12-01T00:00:00',
+                    resolvedAt: null,
+                },
+            ])
+        })
+
+        const activeBell = screen.getByRole('button', {
+            name: /notifications \(1 active\)/i,
+        })
+        fireEvent.click(activeBell)
+        expect(
+            screen.getByText(/sync conflict in test analytics workspace/i)
+        ).toBeInTheDocument()
+
+        fireEvent.click(
+            screen.getByRole('button', { name: /open workspace/i })
+        )
+        await waitFor(() => {
+            expect(
+                screen.getByText('Conflict Workspace Target')
+            ).toBeInTheDocument()
+        })
+    })
+
+    it('manages modal focus, Tab wrapping, Escape dismissal, and focus restoration', () => {
+        render(
+            <MemoryRouter initialEntries={['/']}>
+                <Routes>
+                    <Route path="/" element={<Dashboard />} />
+                </Routes>
+            </MemoryRouter>
+        )
+
+        const newWorkspaceBtn = screen.getByRole('button', {
+            name: /new workspace/i,
+        })
+        newWorkspaceBtn.focus()
+        fireEvent.click(newWorkspaceBtn)
+
+        const dialog = screen.getByRole('dialog', {
+            name: /create workspace/i,
+        })
+        expect(dialog).toHaveAttribute('aria-modal', 'true')
+
+        // First input receives initial focus and links to label
+        const nameInput = screen.getByLabelText(/workspace name/i)
+        expect(document.activeElement).toBe(nameInput)
+
+        // Shift+Tab from first focusable element wraps to last focusable inside modal
+        const closeBtn = screen.getByRole('button', { name: /close modal/i })
+        closeBtn.focus()
+        fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })
+        expect(document.activeElement).toBe(
+            screen.getByRole('button', { name: /^create workspace$/i })
+        )
+
+        // Escape closes modal and restores focus to trigger button
+        fireEvent.keyDown(document, { key: 'Escape' })
+        expect(
+            screen.queryByRole('dialog', { name: /create workspace/i })
+        ).not.toBeInTheDocument()
+        expect(document.activeElement).toBe(newWorkspaceBtn)
+    })
+
+    it('renders accessible Demo Mode guidance, sample dataset labels, main landmark, and aria-live status on WorkspacePage', () => {
+        render(
+            <MemoryRouter initialEntries={['/workspace/1']}>
+                <Routes>
+                    <Route path="/workspace/:id" element={<WorkspacePage />} />
+                </Routes>
+            </MemoryRouter>
+        )
+
+        expect(screen.getByRole('main')).toBeInTheDocument()
+        expect(screen.getByText(/interactive demo mode/i)).toBeInTheDocument()
+        expect(
+            screen.getByText(/sample preview dataset/i)
+        ).toBeInTheDocument()
+        expect(screen.getByTestId('save-status-text')).toHaveAttribute(
+            'aria-live',
+            'polite'
+        )
+    })
+
+    it('renders LoginPage with main landmark and accessible validation error alerts', async () => {
+        render(
+            <MemoryRouter initialEntries={['/login']}>
+                <Routes>
+                    <Route path="/login" element={<LoginPage />} />
+                </Routes>
+            </MemoryRouter>
+        )
+
+        expect(screen.getByRole('main')).toBeInTheDocument()
+
+        act(() => {
+            useAuthStore.setState({
+                authError: 'Validation failed',
+                validationErrors: {
+                    email: 'Invalid email format',
+                },
+            })
+        })
+
+        const emailInput = screen.getByLabelText(/^email$/i)
+        expect(emailInput).toHaveAttribute('aria-invalid', 'true')
+        expect(emailInput).toHaveAttribute(
+            'aria-describedby',
+            'login-email-error'
+        )
+        expect(screen.getByText('Invalid email format')).toHaveAttribute(
+            'role',
+            'alert'
+        )
     })
 })

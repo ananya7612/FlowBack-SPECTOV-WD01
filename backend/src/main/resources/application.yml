@@ -22,7 +22,7 @@ spring:
     baseline-on-migrate: false
 
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${PORT:${SERVER_PORT:8080}}
 
 flowback:
   security:

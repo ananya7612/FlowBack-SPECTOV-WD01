@@ -1,7 +1,20 @@
 import { create } from 'zustand'
 import { persist, createJSONStorage } from 'zustand/middleware'
-import { indexedDbStorage } from './indexedDbStorage'
+import {
+    getActiveStorageScope,
+    indexedDbStorage,
+    runWithPersistenceSuppressed,
+} from './indexedDbStorage'
 import { useStorageStatusStore } from './storageStatusStore'
+import { useSyncQueueStore } from './syncQueueStore'
+import { useAuthStore } from './authStore'
+import {
+    clearAllDeletedWorkspaces,
+    clearWorkspaceDeleted,
+    emitWorkspaceCatalogSynced,
+    emitWorkspaceDeleted,
+    markWorkspaceDeleted,
+} from './workspaceLifecycle'
 import { workspacesApi } from '../api/workspaces'
 import { ApiError } from '../api/client'
 import type {
@@ -33,12 +46,28 @@ export interface WorkspacePagination {
     totalPages: number
 }
 
+export const WORKSPACE_NAME_MAX_LENGTH = 80
+export const CLIENT_SLUG_MAX_LENGTH = 100
+
+function notifyWorkspaceDeleted(workspaceId: string): void {
+    useSyncQueueStore.getState().removeWorkspaceItems(workspaceId)
+    emitWorkspaceDeleted(workspaceId)
+}
+
+function notifyWorkspaceCatalogSynced(validWorkspaceIds: Set<string>): void {
+    useSyncQueueStore.getState().pruneOrphanedItems(validWorkspaceIds)
+    emitWorkspaceCatalogSynced(validWorkspaceIds)
+}
+
 export function canEditWorkspace(role?: string): boolean {
-    return role === undefined || role === 'OWNER' || role === 'EDITOR'
+    if (role === undefined) return true
+    const normalized = role.toUpperCase()
+    return normalized === 'OWNER' || normalized === 'EDITOR'
 }
 
 export function canManageWorkspace(role?: string): boolean {
-    return role === undefined || role === 'OWNER'
+    if (role === undefined) return true
+    return role.toUpperCase() === 'OWNER'
 }
 
 export function mapWorkspaceResponse(
@@ -125,8 +154,10 @@ interface WorkspaceState {
         serverVersion: number,
         updatedAt?: string
     ) => void
+    reconcileRemoteWorkspace: (response: WorkspaceResponse) => Workspace
     clearRemoteError: () => void
     resetToLocalEmpty: () => void
+    resetForAccountTransition: () => void
 }
 
 export const useWorkspaceStore = create<WorkspaceState>()(
@@ -143,12 +174,26 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             },
 
             resetToLocalEmpty: () => {
+                clearAllDeletedWorkspaces()
                 set({
                     workspaces: [],
                     isLoadingRemote: false,
                     remoteError: null,
                     pagination: null,
                     lastSyncedAt: null,
+                })
+            },
+
+            resetForAccountTransition: () => {
+                clearAllDeletedWorkspaces()
+                runWithPersistenceSuppressed(() => {
+                    set({
+                        workspaces: [],
+                        isLoadingRemote: false,
+                        remoteError: null,
+                        pagination: null,
+                        lastSyncedAt: null,
+                    })
                 })
             },
 
@@ -173,9 +218,13 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             },
 
             fetchWorkspaces: async (page = 0, size = 20) => {
+                const startedAuthEpoch = useAuthStore.getState().authEpoch
                 set({ isLoadingRemote: true, remoteError: null })
                 try {
                     const response = await workspacesApi.list(page, size)
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return
+                    }
                     const currentById = new Map(
                         get().workspaces.map((item) => [item.id, item])
                     )
@@ -184,6 +233,18 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                         mapWorkspaceResponse(item, currentById.get(item.id))
                     )
                     const remoteIds = new Set(remoteMapped.map((item) => item.id))
+                    for (const remoteId of remoteIds) {
+                        clearWorkspaceDeleted(remoteId)
+                    }
+
+                    const queuedWsCreateIds = new Set(
+                        useSyncQueueStore
+                            .getState()
+                            .items.filter(
+                                (item) => item.type === 'CREATE_WORKSPACE'
+                            )
+                            .map((item) => item.workspaceId)
+                    )
 
                     // Keep unsynced local-only non-demo workspaces when viewing page 0
                     const localPending =
@@ -191,13 +252,31 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                             ? get().workspaces.filter(
                                   (item) =>
                                       !item.isDemo &&
-                                      item.syncStatus === 'pending' &&
+                                      (item.syncStatus === 'pending' ||
+                                          queuedWsCreateIds.has(item.id)) &&
                                       !remoteIds.has(item.id)
                               )
                             : []
 
+                    const nextWorkspaces = [...localPending, ...remoteMapped]
+
+                    if (page === 0 && response.totalPages <= 1) {
+                        const validIds = new Set(
+                            nextWorkspaces.map((item) => item.id)
+                        )
+                        for (const existing of get().workspaces) {
+                            if (
+                                !existing.isDemo &&
+                                !validIds.has(existing.id)
+                            ) {
+                                markWorkspaceDeleted(existing.id)
+                            }
+                        }
+                        notifyWorkspaceCatalogSynced(validIds)
+                    }
+
                     set({
-                        workspaces: [...localPending, ...remoteMapped],
+                        workspaces: nextWorkspaces,
                         isLoadingRemote: false,
                         remoteError: null,
                         pagination: {
@@ -209,6 +288,9 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                         lastSyncedAt: new Date().toISOString(),
                     })
                 } catch (err) {
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return
+                    }
                     const message =
                         err instanceof Error
                             ? err.message
@@ -223,16 +305,29 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             },
 
             createWorkspaceRemote: async (input) => {
+                const startedAuthEpoch = useAuthStore.getState().authEpoch
                 const trimmedName = input.name.trim()
                 const trimmedDesc = input.description?.trim() ?? ''
+                const trimmedClientSlug = input.clientSlug?.trim() ?? ''
+                if (!trimmedName) {
+                    const message = 'Workspace name is required.'
+                    set({ remoteError: message })
+                    return { ok: false, error: message }
+                }
+                if (trimmedClientSlug.length > CLIENT_SLUG_MAX_LENGTH) {
+                    const message = `Client slug must not exceed ${CLIENT_SLUG_MAX_LENGTH} characters.`
+                    set({ remoteError: message })
+                    return { ok: false, error: message }
+                }
                 const localId = input.id ?? crypto.randomUUID()
+                clearWorkspaceDeleted(localId)
 
                 try {
                     const response = await workspacesApi.create({
                         id: localId,
                         name: trimmedName,
                         dashboardId: input.dashboardId?.trim() || undefined,
-                        clientSlug: input.clientSlug?.trim() || undefined,
+                        clientSlug: trimmedClientSlug || undefined,
                         schemaVersion: input.schemaVersion,
                     })
 
@@ -242,6 +337,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                         description: trimmedDesc,
                         updatedAt: response.updatedAt,
                     })
+
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return { ok: true, workspace: mapped }
+                    }
 
                     set((state) => ({
                         workspaces: [
@@ -256,16 +355,33 @@ export const useWorkspaceStore = create<WorkspaceState>()(
 
                     return { ok: true, workspace: mapped }
                 } catch (err) {
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return { ok: false, error: 'Session changed' }
+                    }
                     if (err instanceof ApiError && err.isNetworkError) {
                         const fallbackWorkspace: Workspace = {
                             id: localId,
                             name: trimmedName,
                             description: trimmedDesc || 'Created offline',
+                            dashboardId:
+                                input.dashboardId?.trim() || 'sales-analytics',
+                            clientSlug: trimmedClientSlug || undefined,
+                            currentServerVersion: 0,
+                            schemaVersion: input.schemaVersion ?? 1,
                             updatedAt: new Date().toISOString(),
                             isDemo: false,
                             role: 'OWNER',
                             syncStatus: 'pending',
                         }
+                        useSyncQueueStore
+                            .getState()
+                            .enqueueWorkspaceCreate(localId, {
+                                name: trimmedName,
+                                description: trimmedDesc || undefined,
+                                dashboardId: input.dashboardId?.trim() || undefined,
+                                clientSlug: trimmedClientSlug || undefined,
+                                schemaVersion: input.schemaVersion,
+                            })
                         set((state) => ({
                             workspaces: [
                                 fallbackWorkspace,
@@ -292,9 +408,13 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             },
 
             loadWorkspaceRemote: async (workspaceId) => {
+                const startedAuthEpoch = useAuthStore.getState().authEpoch
                 set({ isLoadingRemote: true, remoteError: null })
                 try {
                     const response = await workspacesApi.getById(workspaceId)
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return null
+                    }
                     const existing = get().workspaces.find(
                         (item) => item.id === workspaceId
                     )
@@ -314,6 +434,9 @@ export const useWorkspaceStore = create<WorkspaceState>()(
 
                     return mapped
                 } catch (err) {
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return null
+                    }
                     const message =
                         err instanceof Error
                             ? err.message
@@ -328,10 +451,27 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             },
 
             updateWorkspaceRemote: async (workspaceId, payload) => {
+                const existingWorkspace = get().workspaces.find(
+                    (item) => item.id === workspaceId
+                )
+                if (existingWorkspace && !canEditWorkspace(existingWorkspace.role)) {
+                    throw new Error(
+                        'Viewers cannot edit workspace details.'
+                    )
+                }
+
+                const trimmedClientSlug = payload.clientSlug?.trim() ?? ''
+                if (trimmedClientSlug.length > CLIENT_SLUG_MAX_LENGTH) {
+                    throw new Error(
+                        `Client slug must not exceed ${CLIENT_SLUG_MAX_LENGTH} characters.`
+                    )
+                }
+
+                const startedAuthEpoch = useAuthStore.getState().authEpoch
                 const response = await workspacesApi.update(workspaceId, {
                     name: payload.name.trim(),
                     dashboardId: payload.dashboardId?.trim() || undefined,
-                    clientSlug: payload.clientSlug?.trim() || undefined,
+                    clientSlug: trimmedClientSlug || undefined,
                     schemaVersion: payload.schemaVersion,
                 })
 
@@ -351,6 +491,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                         : undefined
                 )
 
+                if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                    return updated
+                }
+
                 set((state) => ({
                     workspaces: state.workspaces.map((item) =>
                         item.id === workspaceId ? updated : item
@@ -363,14 +507,61 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             },
 
             deleteWorkspaceRemote: async (workspaceId) => {
-                await workspacesApi.remove(workspaceId)
-                set((state) => ({
-                    workspaces: state.workspaces.filter(
-                        (item) => item.id !== workspaceId
-                    ),
-                    remoteError: null,
-                    lastSyncedAt: new Date().toISOString(),
-                }))
+                const existingWorkspace = get().workspaces.find(
+                    (item) => item.id === workspaceId
+                )
+                if (existingWorkspace && !canManageWorkspace(existingWorkspace.role)) {
+                    throw new Error(
+                        'Only workspace owners can delete a workspace.'
+                    )
+                }
+
+                const hasQueuedCreate = useSyncQueueStore
+                    .getState()
+                    .items.some(
+                        (item) =>
+                            item.type === 'CREATE_WORKSPACE' &&
+                            item.workspaceId === workspaceId
+                    )
+                const isLocalOnlyOrPending =
+                    existingWorkspace?.isDemo === true ||
+                    existingWorkspace?.syncStatus === 'local-only' ||
+                    existingWorkspace?.syncStatus === 'pending' ||
+                    hasQueuedCreate
+
+                const startedAuthEpoch = useAuthStore.getState().authEpoch
+                if (!isLocalOnlyOrPending) {
+                    await workspacesApi.remove(workspaceId)
+                    if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
+                        return
+                    }
+                }
+
+                notifyWorkspaceDeleted(workspaceId)
+                set((state) => {
+                    const existedInList = state.workspaces.some(
+                        (item) => item.id === workspaceId
+                    )
+                    return {
+                        workspaces: state.workspaces.filter(
+                            (item) => item.id !== workspaceId
+                        ),
+                        pagination:
+                            state.pagination && existedInList
+                                ? {
+                                      ...state.pagination,
+                                      totalElements: Math.max(
+                                          0,
+                                          state.pagination.totalElements - 1
+                                      ),
+                                  }
+                                : state.pagination,
+                        remoteError: null,
+                        lastSyncedAt: isLocalOnlyOrPending
+                            ? state.lastSyncedAt
+                            : new Date().toISOString(),
+                    }
+                })
             },
 
             setWorkspaceServerVersion: (
@@ -379,17 +570,50 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                 updatedAt
             ) => {
                 set((state) => ({
-                    workspaces: state.workspaces.map((item) =>
-                        item.id === workspaceId
-                            ? {
-                                  ...item,
-                                  currentServerVersion: serverVersion,
-                                  updatedAt: updatedAt ?? item.updatedAt,
-                                  syncStatus: 'synced',
-                              }
-                            : item
-                    ),
+                    workspaces: state.workspaces.map((item) => {
+                        if (item.id !== workspaceId) return item
+                        const currentVersion = item.currentServerVersion ?? 0
+                        const nextVersion = Math.max(
+                            currentVersion,
+                            serverVersion
+                        )
+                        return {
+                            ...item,
+                            currentServerVersion: nextVersion,
+                            updatedAt:
+                                serverVersion >= currentVersion && updatedAt
+                                    ? updatedAt
+                                    : item.updatedAt,
+                            syncStatus:
+                                item.syncStatus === 'local-only'
+                                    ? 'local-only'
+                                    : 'synced',
+                        }
+                    }),
                 }))
+            },
+
+            reconcileRemoteWorkspace: (response) => {
+                clearWorkspaceDeleted(response.id)
+                const existing = get().workspaces.find(
+                    (item) => item.id === response.id
+                )
+                const mapped = mapWorkspaceResponse(response, existing)
+                set((state) => {
+                    const exists = state.workspaces.some(
+                        (item) => item.id === mapped.id
+                    )
+                    return {
+                        workspaces: exists
+                            ? state.workspaces.map((item) =>
+                                  item.id === mapped.id ? mapped : item
+                              )
+                            : [mapped, ...state.workspaces.filter((w) => !w.isDemo)],
+                        remoteError: null,
+                        lastSyncedAt: new Date().toISOString(),
+                    }
+                })
+                return mapped
             },
         }),
         {
@@ -398,15 +622,22 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             partialize: (state) => ({
                 workspaces: state.workspaces,
             }),
-            onRehydrateStorage: () => (_state, error) => {
-                const message = error
-                    ? error instanceof Error
-                        ? error.message
-                        : 'Failed to hydrate workspaces from IndexedDB'
-                    : null
-                useStorageStatusStore
-                    .getState()
-                    .markHydrated(WORKSPACES_STORAGE_KEY, message)
+            onRehydrateStorage: () => {
+                const capturedEpoch = getActiveStorageScope().epoch
+                return (_state, error) => {
+                    const message = error
+                        ? error instanceof Error
+                            ? error.message
+                            : 'Failed to hydrate workspaces from IndexedDB'
+                        : null
+                    useStorageStatusStore
+                        .getState()
+                        .markHydrated(
+                            WORKSPACES_STORAGE_KEY,
+                            message,
+                            capturedEpoch
+                        )
+                }
             },
         }
     )

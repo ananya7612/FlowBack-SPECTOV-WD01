@@ -198,6 +198,35 @@ class WorkspaceSnapshotServiceTest {
                 .isInstanceOf(AccessDeniedException.class);
     }
 
+    @Test
+    void rejectsCrossAccountNonMemberAcrossAllSnapshotEndpoints() throws Exception {
+        User outsider = activeUser();
+        outsider.setId(UUID.randomUUID());
+        outsider.setEmail("outsider@example.com");
+        AuthenticatedPrincipal outsiderPrincipal = new AuthenticatedPrincipal(outsider.getId(), UUID.randomUUID());
+        UUID snapId = UUID.randomUUID();
+
+        when(userRepository.findById(outsider.getId())).thenReturn(Optional.of(outsider));
+        when(workspaceRepository.existsById(workspace.getId())).thenReturn(true);
+        when(workspaceRepository.findByIdForUpdate(workspace.getId())).thenReturn(Optional.of(workspace));
+        when(workspaceMemberRepository.findByWorkspaceIdAndUserId(workspace.getId(), outsider.getId()))
+                .thenReturn(Optional.empty());
+
+        CreateSnapshotRequest req = new CreateSnapshotRequest(
+                null, objectMapper.readTree("{\"period\":\"6\"}"), 1, "manual"
+        );
+        assertThatThrownBy(() -> snapshotService.createSnapshot(outsiderPrincipal, workspace.getId(), req))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> snapshotService.listSnapshots(outsiderPrincipal, workspace.getId(), 0, 20))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> snapshotService.getSnapshotById(outsiderPrincipal, workspace.getId(), snapId))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> snapshotService.getSnapshotByVersion(outsiderPrincipal, workspace.getId(), 1))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> snapshotService.getLatestSnapshot(outsiderPrincipal, workspace.getId()))
+                .isInstanceOf(AccessDeniedException.class);
+    }
+
     private User activeUser() {
         User user = new User();
         user.setId(UUID.randomUUID());

@@ -1,0 +1,9 @@
+target/
+.env
+.env.*
+!.env.example
+application-local.yml
+*.log
+.idea/
+*.iml
+.mvn/

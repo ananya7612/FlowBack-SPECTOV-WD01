@@ -245,41 +245,40 @@ public class SyncService {
         operation.setResponseStatus(HttpStatus.CONFLICT.value());
         operation.setCreatedAt(now);
 
+        StateConflict conflict = new StateConflict();
+        conflict.setId(UUID.randomUUID());
+        conflict.setWorkspace(workspace);
+        conflict.setSyncOperation(operation);
+        conflict.setBaseServerVersion(request.baseServerVersion());
+        conflict.setServerVersion(currentVersion);
+        conflict.setServerSnapshot(serverSnapshotOpt.orElse(null));
+        conflict.setClientSnapshotJson(canonicalSnapshotJson);
+        conflict.setStatus(ConflictStatus.OPEN.name());
+        conflict.setCreatedAt(now);
+
+        ConflictResponse conflictResponse = ConflictResponse.from(conflict, objectMapper);
+        SyncResponse response = new SyncResponse(
+                operation.getId(),
+                workspace.getId(),
+                idempotencyKey,
+                SyncOutcome.CONFLICT.name(),
+                HttpStatus.CONFLICT.value(),
+                request.baseServerVersion(),
+                request.localRevision(),
+                currentVersion,
+                request.schemaVersion(),
+                serverSnapshotOpt.map(WorkspaceSnapshot::getId).orElse(null),
+                null,
+                conflictResponse,
+                now
+        );
+
+        operation.setResponsePayloadJson(accessSupport.writeJson(response));
+
         try {
             SyncOperation savedOp = syncOperationRepository.save(operation);
-
-            StateConflict conflict = new StateConflict();
-            conflict.setId(UUID.randomUUID());
-            conflict.setWorkspace(workspace);
             conflict.setSyncOperation(savedOp);
-            conflict.setBaseServerVersion(request.baseServerVersion());
-            conflict.setServerVersion(currentVersion);
-            conflict.setServerSnapshot(serverSnapshotOpt.orElse(null));
-            conflict.setClientSnapshotJson(canonicalSnapshotJson);
-            conflict.setStatus(ConflictStatus.OPEN.name());
-            conflict.setCreatedAt(now);
-
             StateConflict savedConflict = stateConflictRepository.save(conflict);
-            ConflictResponse conflictResponse = ConflictResponse.from(savedConflict, objectMapper);
-
-            SyncResponse response = new SyncResponse(
-                    savedOp.getId(),
-                    workspace.getId(),
-                    idempotencyKey,
-                    SyncOutcome.CONFLICT.name(),
-                    HttpStatus.CONFLICT.value(),
-                    request.baseServerVersion(),
-                    request.localRevision(),
-                    currentVersion,
-                    request.schemaVersion(),
-                    serverSnapshotOpt.map(WorkspaceSnapshot::getId).orElse(null),
-                    null,
-                    conflictResponse,
-                    now
-            );
-
-            savedOp.setResponsePayloadJson(accessSupport.writeJson(response));
-            syncOperationRepository.save(savedOp);
 
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("syncOperationId", savedOp.getId().toString());

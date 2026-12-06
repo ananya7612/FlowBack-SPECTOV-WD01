@@ -27,12 +27,17 @@ import com.flowback.security.AuthenticatedPrincipal;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.access.AccessDeniedException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -41,8 +46,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -174,7 +181,12 @@ class SyncServiceTest {
                 .thenReturn(Optional.empty());
         when(workspaceSnapshotRepository.findByWorkspaceIdAndServerVersion(workspace.getId(), 3))
                 .thenReturn(Optional.of(serverSnapshot));
-        when(syncOperationRepository.save(any(SyncOperation.class))).thenAnswer(inv -> inv.getArgument(0));
+        List<String> payloadsAtSaveTime = new ArrayList<>();
+        when(syncOperationRepository.save(any(SyncOperation.class))).thenAnswer(inv -> {
+            SyncOperation op = inv.getArgument(0);
+            payloadsAtSaveTime.add(op.getResponsePayloadJson());
+            return op;
+        });
         when(stateConflictRepository.save(any(StateConflict.class))).thenAnswer(inv -> inv.getArgument(0));
 
         SyncRequest request = new SyncRequest(
@@ -204,20 +216,62 @@ class SyncServiceTest {
         assertThat(workspace.getCurrentServerVersion()).isEqualTo(3);
         verify(workspaceSnapshotRepository, never()).save(any());
 
+        ArgumentCaptor<SyncOperation> opCaptor = ArgumentCaptor.forClass(SyncOperation.class);
         ArgumentCaptor<StateConflict> conflictCaptor = ArgumentCaptor.forClass(StateConflict.class);
-        verify(stateConflictRepository).save(conflictCaptor.capture());
-        assertThat(conflictCaptor.getValue().getStatus()).isEqualTo(ConflictStatus.OPEN.name());
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> detailsCaptor = ArgumentCaptor.forClass(Map.class);
 
-        verify(recoveryEventService).recordEvent(
+        InOrder saveOrder = inOrder(syncOperationRepository, stateConflictRepository, recoveryEventService);
+        saveOrder.verify(syncOperationRepository, times(1)).save(opCaptor.capture());
+        saveOrder.verify(stateConflictRepository, times(1)).save(conflictCaptor.capture());
+        saveOrder.verify(recoveryEventService, times(1)).recordEvent(
                 eq(workspace),
                 eq(actor),
                 eq(session),
                 eq(RecoveryEventType.SYNC_CONFLICT),
                 isNull(),
                 eq(serverSnapshot),
-                any(),
+                detailsCaptor.capture(),
                 any()
         );
+
+        assertThat(payloadsAtSaveTime).hasSize(1);
+        assertThat(payloadsAtSaveTime.getFirst()).isNotBlank();
+
+        SyncOperation savedOp = opCaptor.getValue();
+        assertThat(savedOp.getId()).isEqualTo(response.syncOperationId());
+        assertThat(savedOp.getOutcome()).isEqualTo(SyncOutcome.CONFLICT.name());
+        assertThat(savedOp.getResponseStatus()).isEqualTo(409);
+        assertThat(savedOp.getResponsePayloadJson()).isNotBlank();
+
+        JsonNode storedResponse = objectMapper.readTree(savedOp.getResponsePayloadJson());
+        assertThat(storedResponse.get("syncOperationId").asString()).isEqualTo(response.syncOperationId().toString());
+        assertThat(storedResponse.get("outcome").asString()).isEqualTo(SyncOutcome.CONFLICT.name());
+        assertThat(storedResponse.get("responseStatus").asInt()).isEqualTo(409);
+        assertThat(storedResponse.get("conflict").get("id").asString()).isEqualTo(response.conflict().id().toString());
+        assertThat(storedResponse.get("conflict").get("status").asString()).isEqualTo(ConflictStatus.OPEN.name());
+        assertThat(storedResponse.get("conflict").get("baseServerVersion").asInt()).isEqualTo(1);
+        assertThat(storedResponse.get("conflict").get("serverVersion").asInt()).isEqualTo(3);
+        assertThat(storedResponse.get("conflict").get("serverSnapshotId").asString())
+                .isEqualTo(serverSnapshot.getId().toString());
+        assertThat(storedResponse.get("conflict").get("clientSnapshotJson").get("notes").asString())
+                .isEqualTo("Offline client edit");
+        assertThat(storedResponse.get("conflict").get("serverSnapshotJson").get("notes").asString())
+                .isEqualTo("Server v3");
+
+        StateConflict savedConflict = conflictCaptor.getValue();
+        assertThat(savedConflict.getId()).isEqualTo(response.conflict().id());
+        assertThat(savedConflict.getSyncOperation().getId()).isEqualTo(savedOp.getId());
+        assertThat(savedConflict.getStatus()).isEqualTo(ConflictStatus.OPEN.name());
+
+        Map<String, Object> recordedDetails = detailsCaptor.getValue();
+        assertThat(recordedDetails)
+                .containsEntry("syncOperationId", savedOp.getId().toString())
+                .containsEntry("conflictId", savedConflict.getId().toString())
+                .containsEntry("idempotencyKey", "op-stale")
+                .containsEntry("baseServerVersion", 1)
+                .containsEntry("serverVersion", 3)
+                .containsEntry("localRevision", 9);
     }
 
     @Test

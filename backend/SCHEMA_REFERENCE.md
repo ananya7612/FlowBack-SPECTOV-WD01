@@ -12,9 +12,9 @@
 - **Timestamps:** Timestamps use `DATETIME(3)`.
 - **JSON Columns:** `snapshot_json` (`workspace_snapshots`), `response_payload_json` (`sync_operations`), `client_snapshot_json` (`state_conflicts`), and `details_json` (`recovery_events`) use MySQL `JSON`.
 - **Flyway History (`flyway_schema_history`):**
-  - `V1` — Applied successfully, checksum `234119877` (original SQL not present in this repository).
-  - `V2` — Applied successfully, checksum `1705787688` (original SQL not present in this repository).
-  - Note: Local `src/main/resources/db/migration/V1__init_schema.sql` (checksum `480935129`) is incompatible with `flowback_db` and must not overwrite existing history; Flyway execution is gated by `FLOWBACK_FLYWAY_ENABLED` (default `false` for local integration).
+  - `V1` — Applied successfully in existing local `flowback_db`, checksum `234119877`.
+  - `V2` — Applied successfully in existing local `flowback_db`, checksum `1705787688`.
+  - Note: `src/main/resources/db/migration/V1__init_schema.sql` provides the complete 8-table MySQL 8 baseline DDL for fresh deployments (`FLOWBACK_FLYWAY_ENABLED=true`). Existing local `flowback_db` keeps `FLOWBACK_FLYWAY_ENABLED=false` to preserve its existing `V1`/`V2` Flyway history and live data.
 
 ---
 

@@ -5,7 +5,7 @@ function NotFound() {
     const navigate = useNavigate()
 
     return (
-        <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+        <main className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
             <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
                 <p className="text-sm font-semibold text-indigo-600">404</p>
                 <h1 className="mt-2 text-2xl font-bold text-slate-900">
@@ -23,7 +23,7 @@ function NotFound() {
                     Back to Dashboard
                 </button>
             </div>
-        </div>
+        </main>
     )
 }
 
