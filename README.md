@@ -125,27 +125,38 @@ mvn.cmd clean package     # Compile, test, and package production JAR
 
 ## Demo Walkthrough
 
-1. **Register / Sign In:** Open `/register` to create an analyst account and land on the Dashboard (`/`).
-2. **Create & Edit Workspace:** Click **New Workspace**, open it, change the analytics period (`Last 3 / 6 / 12 months`), write Analyst Notes, and scroll down — notice the live status transitions from saving locally to synced.
-3. **Manual Snapshot & Inspection:** Click **Save Snapshot**, inspect any version in the **Recovery Timeline**, or use **Find** by version number.
-4. **Offline Mode & Reconnect Sync:** Switch browser DevTools **Network -> Offline**, edit Analyst Notes, and click **Save Snapshot** — verify IndexedDB persistence, **Pending Sync** counters on Dashboard, and automatic queued replay upon going online.
-5. **Sync Conflict & Recovery History:** Edit the same workspace version from two sessions to trigger a `409 CONFLICT`, resolve via **Keep Server**, **Keep Local**, or **Merge & Save**, and confirm audit entries in **Recovery Event History**.
+1. **Register & Sign In:** Open `/register` to create an account (or sign in at `/login`) and load your Dashboard (`/`).
+2. **Workspace State Persistence, Analyst Notes & Scroll Restoration:** Create or open a workspace, switch the analytics period (`Last 3 / 6 / 12 months`), write Analyst Notes, and scroll down. Changes are debounced and persisted to local IndexedDB (`flowback-storage`) and synced to MySQL; reloading or returning restores your notes, selected period, and scroll position.
+3. **Snapshot Creation & Restoration:** Click **Save Snapshot** to capture a point-in-time state, inspect versions in the **Recovery Timeline** (or look up by version number with **Find**), and click **Restore** on an earlier version to automatically save a pre-restore safety backup before applying the restored state.
+4. **Offline Editing & Automatic Reconnect Sync:** Switch browser DevTools **Network -> Offline**, edit Analyst Notes, and click **Save Snapshot**. Changes persist safely in IndexedDB with **Pending Sync** indicators on the workspace and Dashboard, then replay automatically in dependency order (`CREATE_WORKSPACE` -> `CREATE_SNAPSHOT` -> `SYNC_STATE`) once connectivity returns.
+5. **Conflict Resolution Strategies:** When a `409 CONFLICT` is detected against a newer server version, FlowBack locks the editor to prevent accidental overwrites and lets you resolve via **Keep Server**, **Keep Local**, or **Merge & Save**.
+6. **Recovery Event History:** Review the paginated newest-first audit trail (`SYNC_SUCCESS`, `SYNC_CONFLICT`, `CONFLICT_RESOLVED`) directly inside the workspace recovery panel.
+
+> **Sample Analytics Data Notice:** Revenue charts, KPI metrics, and regional sales tables rendered in the analytics preview use static **sample demonstration data** keyed to the selected period, not real business records. Only workspace metadata, period selection, Analyst Notes, scroll position, snapshots, conflicts, and recovery events are persisted as live user data.
 
 ---
 
-## Screenshots (Placeholders)
+## Project Screenshots
 
-- `[Screenshot 1]` Login / Register screen — *pending capture*
-- `[Screenshot 2]` Dashboard Overview with Pending Sync & Stat Cards — *pending capture*
-- `[Screenshot 3]` Workspace Analytics, Analyst Notes & Recovery Timeline — *pending capture*
-- `[Screenshot 4]` Offline Mode & Pending Snapshot Queue — *pending capture*
-- `[Screenshot 5]` Sync Conflict Resolution (Keep Server / Keep Local / Merge & Save) — *pending capture*
-- `[Screenshot 6]` Mobile Responsive Navigation & Workspace View (`390px`) — *pending capture*
+![FlowBack Dashboard](screenshots/01-dashboard.png)
+
+*Dashboard overview displaying workspace cards, summary statistics, pending sync status, and workspace search.*
+
+![Workspace Analytics](screenshots/02-workspace-analytics.png)
+
+*Workspace analytics view showing sample demonstration charts alongside active sync and server-version indicators.*
+
+![Analyst Notes and Recovery Timeline](screenshots/03-analyst-notes-recovery-timeline.png)
+
+*Analyst Notes editor, scroll-aware workspace persistence, snapshot creation, and versioned Recovery Timeline.*
+
+![Recovery Event History](screenshots/04-recovery-event-history.png)
+
+*Paginated Recovery Event History audit log tracking synchronization, conflict detection, and resolution events.*
 
 ---
 
-## Deployment URLs (Placeholders)
+## Repository & Deployment Status
 
-- **Frontend (Production App):** `<FRONTEND_DEPLOYMENT_URL_PLACEHOLDER>`
-- **Backend Health Endpoint:** `<BACKEND_URL_PLACEHOLDER>/api/v1/health`
-- **GitHub Repository:** `<GITHUB_REPOSITORY_URL_PLACEHOLDER>`
+- **GitHub Repository:** https://github.com/ananya7612/FlowBack-SPECTOV-WD01
+- **Deployment Status:** Production deployment is not currently available. FlowBack is configured and verified for local development and containerized/static-host deployment preparation (`backend/Dockerfile`, `frontend/public/_redirects`, `frontend/vercel.json`) without live hosted URLs.
