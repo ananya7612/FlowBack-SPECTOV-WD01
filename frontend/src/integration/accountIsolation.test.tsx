@@ -29,6 +29,10 @@ import {
     useSyncQueueStore,
     SYNC_QUEUE_STORAGE_KEY,
 } from '../store/syncQueueStore'
+import {
+    useNavigationStore,
+    NAVIGATION_STORAGE_KEY,
+} from '../store/navigationStore'
 import { useStorageStatusStore } from '../store/storageStatusStore'
 import {
     flushPendingStorageOperations,
@@ -151,6 +155,7 @@ describe('Cross-account local data isolation & legacy quarantine', () => {
         useWorkspaceStore.getState().resetForAccountTransition()
         useWorkspaceStateStore.getState().resetForAccountTransition()
         useSyncQueueStore.getState().resetForAccountTransition()
+        useNavigationStore.getState().resetForAccountTransition()
 
         await clearTestIndexedDb()
         resetStorageScopeForTests()
@@ -164,6 +169,9 @@ describe('Cross-account local data isolation & legacy quarantine', () => {
         useStorageStatusStore
             .getState()
             .resetKeyForTests(SYNC_QUEUE_STORAGE_KEY, true)
+        useStorageStatusStore
+            .getState()
+            .resetKeyForTests(NAVIGATION_STORAGE_KEY, true)
     })
 
     afterEach(async () => {
@@ -982,6 +990,13 @@ describe('Cross-account local data isolation & legacy quarantine', () => {
                 resolvedAt: null,
             },
         ])
+        useWorkspaceStateStore
+            .getState()
+            .setMergeDraft('9999aaaa-9999-9999-9999-999999999999', {
+                workspaceId: wsAId,
+                notes: 'Alice secret merge draft',
+                workflowStage: 'review',
+            })
         await flushPendingStorageOperations()
 
         // 2. Account A logs out -> Account B logs in online
@@ -995,6 +1010,7 @@ describe('Cross-account local data isolation & legacy quarantine', () => {
             useWorkspaceStore.getState().workspaces.map((w) => w.id)
         ).toEqual([wsBId])
         expect(useWorkspaceStateStore.getState().snapshots).toHaveLength(0)
+        expect(useWorkspaceStateStore.getState().mergeDrafts).toEqual({})
         expect(
             useSyncQueueStore.getState().conflictsByWorkspace[wsAId]
         ).toBeUndefined()
@@ -1093,5 +1109,197 @@ describe('Cross-account local data isolation & legacy quarantine', () => {
         expect(
             useSyncQueueStore.getState().conflictsByWorkspace[wsAId]
         ).toHaveLength(1)
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[
+                '9999aaaa-9999-9999-9999-999999999999'
+            ]
+        ).toMatchObject({
+            workspaceId: wsAId,
+            notes: 'Alice secret merge draft',
+            workflowStage: 'review',
+        })
+    })
+
+    it('P1 Batch 1: isolates navigation state, dashboard filters, scroll, sidebar section, and modal drafts across guest -> user A -> user B -> user A transitions', async () => {
+        const wsAId = 'aaaa7777-1111-1111-1111-111111111111'
+        const wsBId = 'bbbb7777-2222-2222-2222-222222222222'
+
+        const wsA: WorkspaceResponse = {
+            id: wsAId,
+            name: 'Alice Executive Plan',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'alice-exec',
+            currentServerVersion: 2,
+            schemaVersion: 2,
+            role: 'OWNER',
+            createdAt: '2026-12-01T10:00:00',
+            updatedAt: '2026-12-06T10:00:00',
+        }
+        const wsB: WorkspaceResponse = {
+            id: wsBId,
+            name: 'Bob Revenue Model',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'bob-rev',
+            currentServerVersion: 1,
+            schemaVersion: 1,
+            role: 'OWNER',
+            createdAt: '2026-12-01T10:00:00',
+            updatedAt: '2026-12-06T10:00:00',
+        }
+
+        fetchMock.mockImplementation(async (input, init) => {
+            const url = String(input)
+            const headers = (init?.headers as Record<string, string>) ?? {}
+            const authHeader = headers['Authorization']
+
+            if (url.endsWith('/v1/auth/login')) {
+                const body = JSON.parse(String(init?.body)) as { email: string }
+                return jsonResponse(
+                    body.email.startsWith('bob') ? authB : authA,
+                    200
+                )
+            }
+            if (url.endsWith('/v1/auth/logout')) {
+                return jsonResponse({ message: 'Logged out' }, 200)
+            }
+            if (url.includes('/v1/workspaces?')) {
+                const content =
+                    authHeader === `Bearer ${authB.accessToken}` ? [wsB] : [wsA]
+                return jsonResponse({
+                    content,
+                    page: 0,
+                    size: 12,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        // 1. Guest scope records navigation & modal draft
+        useNavigationStore.getState().recordRouteVisit('/workspace/1')
+        useNavigationStore.getState().setDashboardSearchQuery('GuestFilter')
+        useNavigationStore.getState().setDashboardScrollY(180)
+        useNavigationStore.getState().setActiveSidebarSection('Recovery Center')
+        useNavigationStore.getState().setCreateWorkspaceDraft({
+            name: 'Guest Unfinished WS',
+            description: 'Guest draft desc',
+            clientSlug: '',
+        })
+        await flushPendingStorageOperations()
+
+        // 2. Guest logs in as Account A -> guest navigation & drafts must not leak
+        await useAuthStore.getState().login(userA.email, 'StrongPass123!')
+        expect(useNavigationStore.getState().lastVisitedRoute).toBeNull()
+        expect(useNavigationStore.getState().dashboardSearchQuery).toBe('')
+        expect(useNavigationStore.getState().dashboardScrollY).toBe(0)
+        expect(useNavigationStore.getState().activeSidebarSection).toBe(
+            'Overview'
+        )
+        expect(useNavigationStore.getState().createWorkspaceDraft).toBeNull()
+
+        // Account A saves its own navigation & modal drafts
+        await useWorkspaceStore.getState().fetchWorkspaces(0, 12)
+        useNavigationStore.getState().recordRouteVisit(`/workspace/${wsAId}`)
+        useNavigationStore.getState().setDashboardSearchQuery('Alice Exec')
+        useNavigationStore.getState().setDashboardPage(1)
+        useNavigationStore.getState().setDashboardScrollY(340)
+        useNavigationStore.getState().setActiveSidebarSection('Device Activity')
+        useNavigationStore.getState().setCreateWorkspaceDraft({
+            name: 'Alice Secret Create Draft',
+            description: 'Confidential Q4',
+            clientSlug: 'alice-q4',
+        })
+        useNavigationStore.getState().setEditWorkspaceDraft(wsAId, {
+            name: 'Alice Edited Title',
+            clientSlug: 'alice-edited',
+            description: 'Alice edited desc',
+        })
+        await flushPendingStorageOperations()
+
+        // 3. Account A logs out -> Account B logs in -> Account A's navigation & drafts are isolated
+        await useAuthStore.getState().logout()
+        expect(useNavigationStore.getState().lastVisitedRoute).toBeNull()
+        expect(useNavigationStore.getState().createWorkspaceDraft).toBeNull()
+
+        await useAuthStore.getState().login(userB.email, 'StrongPass123!')
+        await useWorkspaceStore.getState().fetchWorkspaces(0, 12)
+
+        expect(useNavigationStore.getState().lastVisitedRoute).toBeNull()
+        expect(useNavigationStore.getState().dashboardSearchQuery).toBe('')
+        expect(useNavigationStore.getState().dashboardPage).toBe(0)
+        expect(useNavigationStore.getState().activeSidebarSection).toBe(
+            'Overview'
+        )
+        expect(useNavigationStore.getState().createWorkspaceDraft).toBeNull()
+        expect(
+            useNavigationStore.getState().editWorkspaceDrafts[wsAId]
+        ).toBeUndefined()
+
+        // Account B saves its own state and renders Dashboard (must NOT see Alice's Resume banner or draft)
+        useNavigationStore.getState().recordRouteVisit(`/workspace/${wsBId}`)
+        useNavigationStore.getState().setDashboardSearchQuery('Bob Rev')
+        useNavigationStore.getState().setCreateWorkspaceDraft({
+            name: 'Bob Draft WS',
+            description: 'Bob draft',
+            clientSlug: 'bob-draft',
+        })
+        await flushPendingStorageOperations()
+
+        const bobDash = renderRoutedApp(['/'])
+        await waitFor(() => {
+            expect(screen.getByText('Dashboard Overview')).toBeInTheDocument()
+        })
+        expect(
+            screen.getByRole('region', { name: /resume where you left off/i })
+        ).toHaveTextContent('Bob Revenue Model')
+        expect(screen.queryByText('Alice Executive Plan')).not.toBeInTheDocument()
+        expect(screen.getByLabelText(/^search workspaces$/i)).toHaveValue('Bob Rev')
+        bobDash.unmount()
+
+        // Verify distinct IndexedDB keys on disk
+        const db = await openDB('flowback-storage', 1)
+        const rawGuestNav = (await db.get(
+            'zustand',
+            `${NAVIGATION_STORAGE_KEY}:guest`
+        )) as string
+        const rawAliceNav = (await db.get(
+            'zustand',
+            getScopedStorageKey(NAVIGATION_STORAGE_KEY, userA.id)
+        )) as string
+        const rawBobNav = (await db.get(
+            'zustand',
+            getScopedStorageKey(NAVIGATION_STORAGE_KEY, userB.id)
+        )) as string
+        db.close()
+
+        expect(rawGuestNav).toContain('Guest Unfinished WS')
+        expect(rawGuestNav).not.toContain('Alice Secret Create Draft')
+        expect(rawAliceNav).toContain('Alice Secret Create Draft')
+        expect(rawAliceNav).toContain('Alice Edited Title')
+        expect(rawAliceNav).not.toContain('Bob Draft WS')
+        expect(rawBobNav).toContain('Bob Draft WS')
+        expect(rawBobNav).not.toContain('Alice Secret Create Draft')
+
+        // 4. Switch back to Account A -> Alice's navigation & drafts restore intact
+        await useAuthStore.getState().logout()
+        await useAuthStore.getState().login(userA.email, 'StrongPass123!')
+
+        expect(useNavigationStore.getState()).toMatchObject({
+            lastVisitedRoute: `/workspace/${wsAId}`,
+            lastWorkspaceId: wsAId,
+            dashboardSearchQuery: 'Alice Exec',
+            dashboardPage: 1,
+            dashboardScrollY: 340,
+            activeSidebarSection: 'Device Activity',
+            createWorkspaceDraft: {
+                name: 'Alice Secret Create Draft',
+            },
+        })
+        expect(
+            useNavigationStore.getState().editWorkspaceDrafts[wsAId]
+        ).toMatchObject({
+            name: 'Alice Edited Title',
+        })
     })
 })

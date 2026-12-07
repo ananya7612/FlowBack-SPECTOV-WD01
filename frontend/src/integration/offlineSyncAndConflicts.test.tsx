@@ -27,14 +27,20 @@ import {
     SYNC_QUEUE_STORAGE_KEY,
 } from '../store/syncQueueStore'
 import {
+    useNavigationStore,
+    NAVIGATION_STORAGE_KEY,
+} from '../store/navigationStore'
+import {
     flushPendingStorageOperations,
     indexedDbStorage,
+    runWithPersistenceSuppressed,
 } from '../store/indexedDbStorage'
 import { useStorageStatusStore } from '../store/storageStatusStore'
 import { resetApiClientForTests } from '../api/client'
 import {
     flushSyncQueue,
     resetSyncEngineForTests,
+    resolveWorkspaceConflict,
     startAutoSyncListeners,
 } from '../services/syncEngine'
 import type {
@@ -43,6 +49,7 @@ import type {
     SyncResponse,
     UserResponse,
     WorkspaceResponse,
+    WorkspaceSnapshotPayload,
     WorkspaceSnapshotResponse,
 } from '../api/types'
 
@@ -119,6 +126,7 @@ describe('Offline sync queue, auto-reconnection, pending counts, and conflict ha
             snapshotSyncError: null,
         })
         useSyncQueueStore.getState().resetForTests()
+        useNavigationStore.getState().resetForAccountTransition()
         await flushPendingStorageOperations()
 
         useStorageStatusStore
@@ -130,6 +138,9 @@ describe('Offline sync queue, auto-reconnection, pending counts, and conflict ha
         useStorageStatusStore
             .getState()
             .resetKeyForTests(SYNC_QUEUE_STORAGE_KEY, true)
+        useStorageStatusStore
+            .getState()
+            .resetKeyForTests(NAVIGATION_STORAGE_KEY, true)
     })
 
     afterEach(async () => {
@@ -4363,5 +4374,613 @@ describe('Offline sync queue, auto-reconnection, pending counts, and conflict ha
                 .getState()
                 .snapshots.every((s) => s.syncStatus === 'synced')
         ).toBe(true)
+    })
+
+    it('regression 22: syncs full v2 operational state across offline rehydrate, snapshots, sync, and conflict resolution with persistent mergeDrafts', async () => {
+        useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+        const wsId = 'ws-p0-batch1-sync'
+
+        const remoteWorkspace: WorkspaceResponse = {
+            id: wsId,
+            name: 'P0 Batch 1 Sync Board',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'p0-sync',
+            currentServerVersion: 2,
+            schemaVersion: 2,
+            role: 'OWNER',
+            createdAt: '2026-12-06T09:00:00.000Z',
+            updatedAt: '2026-12-06T09:00:00.000Z',
+        }
+
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    ...remoteWorkspace,
+                    description: 'sales-analytics · p0-sync',
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    period: '6',
+                    notes: 'Base server v2 notes',
+                    scrollY: 50,
+                    lastSaved: '2026-12-06T09:00:00.000Z',
+                    baseServerVersion: 2,
+                    localRevision: 0,
+                    dirty: false,
+                    schemaVersion: 2,
+                    workflowStage: 'analysis',
+                },
+            },
+        })
+
+        // 1. Offline operational edits + manual snapshot
+        setNavigatorOnline(false)
+        fetchMock.mockRejectedValue(new TypeError('Offline'))
+        useWorkspaceStateStore.getState().updateSession(wsId, {
+            period: '12',
+            notes: 'Offline v2 notes',
+            scrollY: 310,
+            workflowStage: 'review',
+            selectedComponents: {
+                chartMetric: 'orders',
+                selectedRegion: 'South',
+            },
+            calculations: {
+                growthAdjustmentPct: 18,
+                targetMarginPct: 30,
+                projectedRevenue: 820000,
+                estimatedMargin: 246000,
+            },
+            uiPosition: {
+                scrollY: 310,
+                notesSelectionStart: 0,
+                notesSelectionEnd: 7,
+            },
+            pendingAction: {
+                type: 'workspace_edit',
+                targetId: wsId,
+                label: 'Offline review pass',
+            },
+        })
+
+        const offlineSnap = await useWorkspaceStateStore
+            .getState()
+            .createSnapshotRemote(wsId, 'manual')
+        expect(offlineSnap.ok).toBe(true)
+        expect(offlineSnap.synced).toBe(false)
+
+        // Subsequent offline operational change after snapshot keeps SYNC_STATE pending
+        useWorkspaceStateStore.getState().updateSession(wsId, {
+            notes: 'Offline v2 post-snapshot notes',
+            workflowStage: 'ready',
+            uiPosition: {
+                scrollY: 310,
+                notesSelectionStart: 0,
+                notesSelectionEnd: 7,
+            },
+        })
+
+        await flushPendingStorageOperations()
+        runWithPersistenceSuppressed(() => {
+            useWorkspaceStateStore.setState({ sessions: {}, snapshots: [] })
+            useSyncQueueStore.setState({ items: [], conflictsByWorkspace: {} })
+        })
+        await useWorkspaceStateStore.persist.rehydrate()
+        await useSyncQueueStore.persist.rehydrate()
+
+        // 2. Reconnect: first snapshot syncs as v3 (schemaVersion 2), then SYNC_STATE collides with concurrent v4 on server
+        setNavigatorOnline(true)
+        const capturedBodies: Array<{ endpoint: string; body: Record<string, unknown> }> = []
+        const conflictId = 'conflict-v2-p0-batch1'
+
+        fetchMock.mockImplementation(async (input, init) => {
+            const url = String(input)
+            if (url.endsWith(`/v1/workspaces/${wsId}/snapshots`) && init?.method === 'POST') {
+                const body = JSON.parse(String(init.body)) as Record<string, unknown>
+                capturedBodies.push({ endpoint: 'snapshot', body })
+                return jsonResponse(
+                    {
+                        id: String(body.id),
+                        workspaceId: wsId,
+                        serverVersion: 3,
+                        schemaVersion: 2,
+                        snapshotJson: body.snapshotJson,
+                        reason: 'manual',
+                        createdByUserId: mockUser.id,
+                        deviceSessionId: mockAuthResponse.sessionId,
+                        createdAt: '2026-12-06T09:05:00.000Z',
+                    },
+                    201
+                )
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}/sync`) && init?.method === 'POST') {
+                const body = JSON.parse(String(init.body)) as Record<string, unknown>
+                capturedBodies.push({ endpoint: 'sync', body })
+                return jsonResponse(
+                    {
+                        syncOperationId: 'sync-op-v2-conflict',
+                        workspaceId: wsId,
+                        idempotencyKey: String(body.idempotencyKey),
+                        outcome: 'CONFLICT',
+                        responseStatus: 409,
+                        baseServerVersion: Number(body.baseServerVersion),
+                        localRevision: Number(body.localRevision),
+                        resultingServerVersion: 4,
+                        schemaVersion: 2,
+                        snapshotId: null,
+                        snapshot: null,
+                        conflict: {
+                            id: conflictId,
+                            workspaceId: wsId,
+                            syncOperationId: 'sync-op-v2-conflict',
+                            baseServerVersion: 3,
+                            serverVersion: 4,
+                            serverSnapshotId: 'snap-server-v4',
+                            serverSnapshotJson: {
+                                period: '6',
+                                notes: 'Concurrent server v4 notes',
+                                scrollY: 90,
+                                workflowStage: 'ready',
+                                selectedComponents: {
+                                    chartMetric: 'revenue',
+                                    selectedRegion: 'North',
+                                },
+                            },
+                            clientSnapshotJson: body.snapshotJson as WorkspaceSnapshotPayload,
+                            status: 'OPEN',
+                            resolutionStrategy: null,
+                            resolvedSnapshotId: null,
+                            resolvedByUserId: null,
+                            createdAt: '2026-12-06T09:06:00.000Z',
+                            resolvedAt: null,
+                        },
+                        createdAt: '2026-12-06T09:06:00.000Z',
+                    },
+                    409
+                )
+            }
+            if (
+                url.endsWith(`/v1/workspaces/${wsId}/conflicts/${conflictId}/resolve`) &&
+                init?.method === 'POST'
+            ) {
+                const body = JSON.parse(String(init.body)) as {
+                    strategy: string
+                    mergedSnapshotJson: WorkspaceSnapshotPayload
+                    schemaVersion: number
+                }
+                capturedBodies.push({
+                    endpoint: 'resolve',
+                    body: body as unknown as Record<string, unknown>,
+                })
+                return jsonResponse({
+                    id: conflictId,
+                    workspaceId: wsId,
+                    syncOperationId: 'sync-op-v2-conflict',
+                    baseServerVersion: 3,
+                    serverVersion: 4,
+                    serverSnapshotId: 'snap-server-v4',
+                    serverSnapshotJson: {
+                        period: '6',
+                        notes: 'Concurrent server v4 notes',
+                        scrollY: 90,
+                        workflowStage: 'ready',
+                    },
+                    clientSnapshotJson: body.mergedSnapshotJson,
+                    status: 'RESOLVED',
+                    resolutionStrategy: 'MERGE',
+                    resolvedSnapshotId: 'snap-merged-v5',
+                    resolvedByUserId: mockUser.id,
+                    createdAt: '2026-12-06T09:06:00.000Z',
+                    resolvedAt: '2026-12-06T09:07:00.000Z',
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}/snapshots/snap-merged-v5`)) {
+                const resolveCall = capturedBodies.find(
+                    (c) => c.endpoint === 'resolve'
+                )
+                return jsonResponse({
+                    id: 'snap-merged-v5',
+                    workspaceId: wsId,
+                    serverVersion: 5,
+                    schemaVersion: 2,
+                    snapshotJson: resolveCall?.body.mergedSnapshotJson,
+                    reason: 'conflict_merge',
+                    createdByUserId: mockUser.id,
+                    deviceSessionId: mockAuthResponse.sessionId,
+                    createdAt: '2026-12-06T09:07:00.000Z',
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        await flushSyncQueue(wsId)
+
+        // Verify both snapshot and sync payloads preserved full v2 operational fields
+        const snapCall = capturedBodies.find((c) => c.endpoint === 'snapshot')
+        const syncCall = capturedBodies.find((c) => c.endpoint === 'sync')
+        expect(snapCall?.body.schemaVersion).toBe(2)
+        expect(snapCall?.body.snapshotJson).toMatchObject({
+            period: '12',
+            notes: 'Offline v2 notes',
+            workflowStage: 'review',
+            selectedComponents: { chartMetric: 'orders', selectedRegion: 'South' },
+            calculations: { growthAdjustmentPct: 18, targetMarginPct: 30 },
+        })
+        expect(syncCall?.body.schemaVersion).toBe(2)
+        expect(syncCall?.body.snapshotJson).toMatchObject({
+            notes: 'Offline v2 post-snapshot notes',
+            workflowStage: 'ready',
+            uiPosition: {
+                scrollY: 310,
+                notesSelectionStart: 0,
+                notesSelectionEnd: 7,
+            },
+        })
+
+        // Save unfinished mergeDraft, verify it survives rehydrate, then resolve conflict
+        useWorkspaceStateStore.getState().setMergeDraft(conflictId, {
+            workspaceId: wsId,
+            notes: 'Merged v4 + offline notes',
+            workflowStage: 'ready',
+            selectedComponents: { chartMetric: 'orders', selectedRegion: 'North' },
+            calculations: { growthAdjustmentPct: 18, targetMarginPct: 30 },
+        })
+        await flushPendingStorageOperations()
+        runWithPersistenceSuppressed(() => {
+            useWorkspaceStateStore.setState({ mergeDrafts: {} })
+        })
+        await useWorkspaceStateStore.persist.rehydrate()
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictId]?.notes
+        ).toBe('Merged v4 + offline notes')
+
+        const openConflict =
+            useSyncQueueStore.getState().conflictsByWorkspace[wsId]![0]!
+        await resolveWorkspaceConflict(wsId, openConflict, {
+            strategy: 'MERGE',
+            schemaVersion: 2,
+            mergedSnapshotJson: {
+                period: '12',
+                notes: 'Merged v4 + offline notes',
+                scrollY: 310,
+                workflowStage: 'ready',
+                selectedComponents: {
+                    chartMetric: 'orders',
+                    selectedRegion: 'North',
+                },
+                calculations: {
+                    growthAdjustmentPct: 18,
+                    targetMarginPct: 30,
+                },
+            },
+        })
+
+        // Resolved session retains merged v2 state and clears conflictId's mergeDraft
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            notes: 'Merged v4 + offline notes',
+            baseServerVersion: 5,
+            dirty: false,
+            schemaVersion: 2,
+            workflowStage: 'ready',
+            selectedComponents: { chartMetric: 'orders', selectedRegion: 'North' },
+        })
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictId]
+        ).toBeUndefined()
+    })
+
+    it('P0 Batch 2: locks Batch 2 controls on conflict, persists operational merge drafts across remount, and merges full v2 state via UI', async () => {
+        const wsId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+        const conflictId = 'conflict-ui-v2-merge'
+
+        const openConflict: ConflictResponse = {
+            id: conflictId,
+            workspaceId: wsId,
+            syncOperationId: 'sync-ui-v2-1',
+            baseServerVersion: 3,
+            serverVersion: 4,
+            serverSnapshotId: 'snap-server-v4-ui',
+            serverSnapshotJson: {
+                period: '12',
+                notes: 'Server operational draft',
+                scrollY: 120,
+                workflowStage: 'review',
+                selectedComponents: {
+                    chartMetric: 'revenue',
+                    selectedRegion: 'West',
+                },
+                calculations: {
+                    growthAdjustmentPct: 12,
+                    targetMarginPct: 22,
+                    projectedRevenue: 842240,
+                    estimatedMargin: 185293,
+                },
+            },
+            clientSnapshotJson: {
+                period: '6',
+                notes: 'Local operational draft',
+                scrollY: 200,
+                workflowStage: 'analysis',
+                selectedComponents: {
+                    chartMetric: 'orders',
+                    selectedRegion: 'North',
+                },
+                calculations: {
+                    growthAdjustmentPct: 15,
+                    targetMarginPct: 25,
+                    projectedRevenue: 433550,
+                    estimatedMargin: 108388,
+                },
+                uiPosition: {
+                    scrollY: 200,
+                    notesSelectionStart: 0,
+                    notesSelectionEnd: 5,
+                },
+                pendingAction: {
+                    type: 'workspace_edit',
+                    targetId: wsId,
+                    label: 'Finish West vs North comparison',
+                },
+            },
+            status: 'OPEN',
+            resolutionStrategy: null,
+            resolvedSnapshotId: null,
+            resolvedByUserId: null,
+            createdAt: '2026-12-06T09:10:00.000Z',
+            resolvedAt: null,
+        }
+
+        const wsResponse: WorkspaceResponse = {
+            id: wsId,
+            name: 'Batch 2 Conflict Workspace',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'batch-2-conflict',
+            currentServerVersion: 4,
+            schemaVersion: 2,
+            role: 'OWNER',
+            createdAt: '2026-12-01T10:00:00.000Z',
+            updatedAt: '2026-12-06T09:10:00.000Z',
+        }
+
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: wsResponse.name,
+                    description: 'sales-analytics · batch-2-conflict',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'batch-2-conflict',
+                    currentServerVersion: 4,
+                    schemaVersion: 2,
+                    role: 'OWNER',
+                    updatedAt: wsResponse.updatedAt,
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    period: '6',
+                    notes: 'Local operational draft',
+                    scrollY: 200,
+                    lastSaved: '2026-12-06T09:05:00.000Z',
+                    baseServerVersion: 3,
+                    localRevision: 2,
+                    dirty: true,
+                    schemaVersion: 2,
+                    workflowStage: 'analysis',
+                    selectedComponents: {
+                        chartMetric: 'orders',
+                        selectedRegion: 'North',
+                    },
+                    calculations: {
+                        growthAdjustmentPct: 15,
+                        targetMarginPct: 25,
+                    },
+                    pendingAction: {
+                        type: 'workspace_edit',
+                        targetId: wsId,
+                        label: 'Finish West vs North comparison',
+                    },
+                },
+            },
+        })
+
+        useSyncQueueStore.getState().setConflicts(wsId, [openConflict])
+
+        let capturedResolveBody: Record<string, unknown> | null = null
+        let isResolved = false
+
+        fetchMock.mockImplementation(async (input, init) => {
+            const url = String(input)
+            if (url.endsWith(`/v1/workspaces/${wsId}/conflicts/${conflictId}/resolve`)) {
+                capturedResolveBody = JSON.parse(String(init?.body)) as Record<
+                    string,
+                    unknown
+                >
+                isResolved = true
+                return jsonResponse({
+                    ...openConflict,
+                    status: 'RESOLVED',
+                    resolutionStrategy: 'MERGE',
+                    resolvedSnapshotId: 'snap-ui-merged-v5',
+                    resolvedByUserId: mockUser.id,
+                    resolvedAt: '2026-12-06T09:15:00.000Z',
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}/snapshots/snap-ui-merged-v5`)) {
+                return jsonResponse({
+                    id: 'snap-ui-merged-v5',
+                    workspaceId: wsId,
+                    serverVersion: 5,
+                    schemaVersion: 2,
+                    snapshotJson: capturedResolveBody?.mergedSnapshotJson,
+                    reason: 'conflict_merge',
+                    createdByUserId: mockUser.id,
+                    deviceSessionId: mockAuthResponse.sessionId,
+                    createdAt: '2026-12-06T09:15:00.000Z',
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/conflicts`)) {
+                return jsonResponse({
+                    content: isResolved ? [] : [openConflict],
+                    page: 0,
+                    size: 20,
+                    totalElements: isResolved ? 0 : 1,
+                    totalPages: isResolved ? 0 : 1,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/snapshots`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/recovery-events`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}`)) {
+                return jsonResponse(wsResponse)
+            }
+            return jsonResponse({}, 404)
+        })
+
+        const view = renderAppAt([`/workspace/${wsId}`])
+
+        await waitFor(() => {
+            expect(
+                screen.getByText(/sync conflict detected \(server v4 vs base v3\)/i)
+            ).toBeInTheDocument()
+        })
+
+        // Verify Server & Local comparison displays operational summary metadata
+        expect(
+            screen.getByText(/Stage: Review · Chart: Revenue · Region: West/i)
+        ).toBeInTheDocument()
+        expect(
+            screen.getByText(/Stage: Analysis · Chart: Orders · Region: North/i)
+        ).toBeInTheDocument()
+
+        // Verify all workspace editor controls remain locked while conflict is open
+        expect(screen.getByLabelText('Workflow stage')).toBeDisabled()
+        expect(screen.getByRole('button', { name: /^orders$/i })).toBeDisabled()
+        expect(screen.getByRole('button', { name: /^north$/i })).toBeDisabled()
+        expect(screen.getByLabelText(/growth adjustment \(%\)/i)).toBeDisabled()
+        expect(screen.getByLabelText(/target margin \(%\)/i)).toBeDisabled()
+        expect(
+            screen.getByRole('textbox', { name: /pending workflow action/i })
+        ).toBeDisabled()
+
+        // Edit operational merge draft fields before resolving
+        fireEvent.change(
+            screen.getByLabelText(/merged notes \(used if you choose/i),
+            { target: { value: 'Combined East + North operational plan' } }
+        )
+        fireEvent.change(screen.getByLabelText('Merged workflow stage'), {
+            target: { value: 'ready' },
+        })
+        fireEvent.change(screen.getByLabelText('Merged chart metric'), {
+            target: { value: 'orders' },
+        })
+        fireEvent.change(screen.getByLabelText('Merged selected region'), {
+            target: { value: 'East' },
+        })
+        fireEvent.change(screen.getByLabelText('Merged growth (%)'), {
+            target: { value: '20' },
+        })
+        fireEvent.change(screen.getByLabelText('Merged margin (%)'), {
+            target: { value: '30' },
+        })
+
+        // Unmount and remount to verify persisted mergeDraft restores unfinished operational edits
+        view.unmount()
+        renderAppAt([`/workspace/${wsId}`])
+
+        await waitFor(() => {
+            expect(
+                screen.getByLabelText(/merged notes \(used if you choose/i)
+            ).toHaveValue('Combined East + North operational plan')
+        })
+        expect(screen.getByLabelText('Merged workflow stage')).toHaveValue(
+            'ready'
+        )
+        expect(screen.getByLabelText('Merged chart metric')).toHaveValue(
+            'orders'
+        )
+        expect(screen.getByLabelText('Merged selected region')).toHaveValue(
+            'East'
+        )
+        expect(screen.getByLabelText('Merged growth (%)')).toHaveValue(20)
+        expect(screen.getByLabelText('Merged margin (%)')).toHaveValue(30)
+
+        // Resolve via Merge & Save
+        fireEvent.click(screen.getByRole('button', { name: /merge & save/i }))
+
+        await waitFor(() => {
+            expect(
+                screen.queryByText(/sync conflict detected/i)
+            ).not.toBeInTheDocument()
+        })
+
+        expect(capturedResolveBody).toMatchObject({
+            strategy: 'MERGE',
+            schemaVersion: 2,
+            mergedSnapshotJson: {
+                notes: 'Combined East + North operational plan',
+                workflowStage: 'ready',
+                selectedComponents: {
+                    chartMetric: 'orders',
+                    selectedRegion: 'East',
+                },
+                calculations: {
+                    growthAdjustmentPct: 20,
+                    targetMarginPct: 30,
+                },
+                uiPosition: {
+                    scrollY: 200,
+                    notesSelectionStart: 0,
+                    notesSelectionEnd: 5,
+                },
+                pendingAction: {
+                    type: 'workspace_edit',
+                    targetId: wsId,
+                    label: 'Finish West vs North comparison',
+                },
+            },
+        })
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictId]
+        ).toBeUndefined()
+
+        // Editor controls unlock after conflict resolution and reflect merged v2 state
+        expect(screen.getByLabelText('Workflow stage')).not.toBeDisabled()
+        expect(screen.getByLabelText('Workflow stage')).toHaveValue('ready')
+        expect(screen.getByRole('button', { name: /^orders$/i })).toHaveAttribute(
+            'aria-pressed',
+            'true'
+        )
+        expect(screen.getByRole('button', { name: /^east$/i })).toHaveAttribute(
+            'aria-pressed',
+            'true'
+        )
+        expect(screen.getByLabelText(/growth adjustment \(%\)/i)).toHaveValue(
+            20
+        )
     })
 })

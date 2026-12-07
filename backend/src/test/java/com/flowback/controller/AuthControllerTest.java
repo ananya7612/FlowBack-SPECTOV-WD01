@@ -2,11 +2,14 @@ package com.flowback.controller;
 
 import com.flowback.config.SecurityConfig;
 import com.flowback.dto.auth.AuthResponse;
+import com.flowback.dto.auth.DeviceSessionResponse;
 import com.flowback.dto.auth.LogoutResponse;
 import com.flowback.dto.auth.UserResponse;
 import com.flowback.entity.DeviceSession;
 import com.flowback.entity.User;
+import com.flowback.exception.BadRequestException;
 import com.flowback.exception.DuplicateEmailException;
+import com.flowback.exception.ResourceNotFoundException;
 import com.flowback.exception.UnauthorizedException;
 import com.flowback.repository.DeviceSessionRepository;
 import com.flowback.security.AuthenticatedPrincipal;
@@ -28,11 +31,13 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -238,6 +243,79 @@ class AuthControllerTest {
                 .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().string("X-Frame-Options", "DENY"))
                 .andExpect(header().string("Referrer-Policy", "strict-origin-when-cross-origin"));
+    }
+
+    @Test
+    void sessionListingAndRevocationEnforceAuthOwnershipAndInvalidateRevokedAccessJwt() throws Exception {
+        mockMvc.perform(get("/api/v1/auth/sessions"))
+                .andExpect(status().isUnauthorized());
+
+        UUID userId = UUID.randomUUID();
+        UUID currentSessionId = UUID.randomUUID();
+        UUID otherSessionId = UUID.randomUUID();
+        UUID foreignSessionId = UUID.randomUUID();
+
+        String currentJwt = jwtService.generateAccessToken(userId, currentSessionId);
+        String otherJwt = jwtService.generateAccessToken(userId, otherSessionId);
+        stubActiveDeviceSession(userId, currentSessionId);
+
+        LocalDateTime now = LocalDateTime.of(2026, 12, 6, 11, 30);
+        when(authService.listActiveSessions(new AuthenticatedPrincipal(userId, currentSessionId)))
+                .thenReturn(List.of(
+                        new DeviceSessionResponse(currentSessionId, "Desktop Chrome", now, now.plusDays(30), now.minusHours(1), true),
+                        new DeviceSessionResponse(otherSessionId, "Mobile Safari", now.minusMinutes(10), now.plusDays(29), now.minusDays(1), false)
+                ));
+
+        mockMvc.perform(get("/api/v1/auth/sessions")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + currentJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].id").value(currentSessionId.toString()))
+                .andExpect(jsonPath("$[0].currentSession").value(true))
+                .andExpect(jsonPath("$[0].refreshTokenHash").doesNotExist())
+                .andExpect(jsonPath("$[0].previousRefreshTokenHash").doesNotExist())
+                .andExpect(jsonPath("$[1].id").value(otherSessionId.toString()))
+                .andExpect(jsonPath("$[1].currentSession").value(false));
+
+        // Self-revocation -> 400
+        when(authService.revokeSession(new AuthenticatedPrincipal(userId, currentSessionId), currentSessionId))
+                .thenThrow(new BadRequestException("Cannot revoke the current active session; use logout instead"));
+        mockMvc.perform(delete("/api/v1/auth/sessions/" + currentSessionId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + currentJwt))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400));
+
+        // Foreign / missing session -> 404
+        when(authService.revokeSession(new AuthenticatedPrincipal(userId, currentSessionId), foreignSessionId))
+                .thenThrow(new ResourceNotFoundException("Device session not found"));
+        mockMvc.perform(delete("/api/v1/auth/sessions/" + foreignSessionId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + currentJwt))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        // Revoking another owned session -> 200
+        when(authService.revokeSession(new AuthenticatedPrincipal(userId, currentSessionId), otherSessionId))
+                .thenReturn(new LogoutResponse("Device session revoked", otherSessionId));
+        mockMvc.perform(delete("/api/v1/auth/sessions/" + otherSessionId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + currentJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.sessionId").value(otherSessionId.toString()));
+
+        // Access JWT belonging to the revoked session is immediately rejected by JwtAuthenticationFilter (401)
+        User user = new User();
+        user.setId(userId);
+        user.setActive(true);
+        DeviceSession revokedOther = new DeviceSession();
+        revokedOther.setId(otherSessionId);
+        revokedOther.setUser(user);
+        revokedOther.setRevokedAt(LocalDateTime.now(ZoneOffset.UTC));
+        revokedOther.setExpiresAt(LocalDateTime.now(ZoneOffset.UTC).plusDays(7));
+        when(deviceSessionRepository.findByIdAndUserIdWithUser(otherSessionId, userId))
+                .thenReturn(Optional.of(revokedOther));
+
+        mockMvc.perform(get("/api/v1/auth/me")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + otherJwt))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.status").value(401));
     }
 
     private void stubActiveDeviceSession(UUID userId, UUID sessionId) {

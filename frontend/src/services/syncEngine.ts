@@ -16,8 +16,8 @@ import {
     type SyncQueueItem,
 } from '../store/syncQueueStore'
 import {
-    normalizePeriod,
-    normalizeScrollY,
+    buildSnapshotPayload,
+    resolvePayloadSchemaVersion,
     STATE_ENGINE_STORAGE_KEY,
     useWorkspaceStateStore,
 } from '../store/workspaceStateStore'
@@ -225,18 +225,26 @@ function reconcilePendingQueueFromStores(): void {
         )
     }
 
-    const queuedStateWsIds = new Set(
+    const queuedStateByWs = new Map(
         queue.items
             .filter((item) => item.type === 'SYNC_STATE')
-            .map((item) => item.workspaceId)
+            .map((item) => [item.workspaceId, item])
     )
     for (const [workspaceId, session] of Object.entries(sessions)) {
-        if (
-            !session?.dirty ||
-            isWorkspaceDeleted(workspaceId) ||
-            queuedStateWsIds.has(workspaceId)
-        ) {
+        if (!session?.dirty || isWorkspaceDeleted(workspaceId)) {
             continue
+        }
+        const existingStateItem = queuedStateByWs.get(workspaceId)
+        if (existingStateItem) {
+            const sessionRev = session.localRevision ?? 1
+            const queuedRev = existingStateItem.localRevision ?? 0
+            if (
+                sessionRev <= queuedRev ||
+                existingStateItem.status === 'syncing' ||
+                existingStateItem.status === 'conflict'
+            ) {
+                continue
+            }
         }
         const ws = workspaces.find((w) => w.id === workspaceId)
         if (ws?.isDemo || (ws && !canEditWorkspace(ws.role))) {
@@ -251,12 +259,11 @@ function reconcilePendingQueueFromStores(): void {
             baseServerVersion:
                 session.baseServerVersion ?? ws?.currentServerVersion ?? 0,
             localRevision: session.localRevision ?? 1,
-            schemaVersion: ws?.schemaVersion ?? 1,
-            payload: {
-                period: normalizePeriod(session.period),
-                notes: typeof session.notes === 'string' ? session.notes : '',
-                scrollY: normalizeScrollY(session.scrollY),
-            },
+            schemaVersion: resolvePayloadSchemaVersion(
+                session,
+                ws?.schemaVersion ?? 1
+            ),
+            payload: buildSnapshotPayload(session),
         })
     }
 }
@@ -381,12 +388,8 @@ async function processSnapshotCreateItem(
     try {
         const response = await snapshotsApi.create(item.workspaceId, {
             id: snapshot.id,
-            snapshotJson: {
-                period: normalizePeriod(snapshot.period),
-                notes: snapshot.notes,
-                scrollY: normalizeScrollY(snapshot.scrollY),
-            },
-            schemaVersion: snapshot.schemaVersion ?? 1,
+            snapshotJson: buildSnapshotPayload(snapshot),
+            schemaVersion: resolvePayloadSchemaVersion(snapshot, 1),
             reason: snapshot.reason ?? 'manual',
         })
         if (!isSameAuthContext(startedAuthEpoch, startedUserId)) {
@@ -480,7 +483,13 @@ async function processStateSyncItem(
     const baseServerVersion =
         item.baseServerVersion ?? workspace?.currentServerVersion ?? 0
     const localRevision = item.localRevision ?? 0
-    const schemaVersion = item.schemaVersion ?? workspace?.schemaVersion ?? 1
+    const schemaVersion = resolvePayloadSchemaVersion(
+        {
+            ...item.payload,
+            schemaVersion: item.schemaVersion,
+        },
+        workspace?.schemaVersion ?? 1
+    )
 
     queue.markItemStatus(item.id, 'syncing')
 
@@ -492,14 +501,7 @@ async function processStateSyncItem(
                 baseServerVersion,
                 localRevision,
                 schemaVersion,
-                snapshotJson: {
-                    period: normalizePeriod(item.payload.period),
-                    notes:
-                        typeof item.payload.notes === 'string'
-                            ? item.payload.notes
-                            : '',
-                    scrollY: normalizeScrollY(item.payload.scrollY),
-                },
+                snapshotJson: buildSnapshotPayload(item.payload),
             }
         )
 
@@ -736,6 +738,10 @@ export function scheduleWorkspaceSync(
     syncTimers.set(workspaceId, timer)
 }
 
+export function hasScheduledWorkspaceSync(workspaceId: string): boolean {
+    return syncTimers.has(workspaceId)
+}
+
 export function cancelScheduledWorkspaceSync(workspaceId: string): void {
     const existingTimer = syncTimers.get(workspaceId)
     if (existingTimer !== undefined) {
@@ -804,15 +810,27 @@ async function reconcileRemoteResolvedWorkspace(
     try {
         latestSnapshot = await snapshotsApi.getLatest(workspaceId)
     } catch {
-        if (resolvedSnapshotIdHint) {
-            try {
-                latestSnapshot = await snapshotsApi.getById(
-                    workspaceId,
-                    resolvedSnapshotIdHint
-                )
-            } catch {
-                // Fall back to workspace metadata / default state
+        // Fallback to hinted snapshot ID below
+    }
+    if (
+        resolvedSnapshotIdHint &&
+        (!latestSnapshot ||
+            (latestSnapshot.serverVersion ?? 0) < fallbackVersion)
+    ) {
+        try {
+            const hintedSnapshot = await snapshotsApi.getById(
+                workspaceId,
+                resolvedSnapshotIdHint
+            )
+            if (
+                !latestSnapshot ||
+                (hintedSnapshot.serverVersion ?? 0) >=
+                    (latestSnapshot.serverVersion ?? 0)
+            ) {
+                latestSnapshot = hintedSnapshot
             }
+        } catch {
+            // Keep latestSnapshot or fall back to workspace metadata / default state
         }
     }
 
@@ -851,6 +869,7 @@ async function reconcileRemoteResolvedWorkspace(
             authoritativeVersion,
             latestSnapshot
         )
+    useWorkspaceStateStore.getState().clearWorkspaceMergeDrafts(workspaceId)
 
     void useWorkspaceStateStore
         .getState()
@@ -880,9 +899,15 @@ export async function refreshOpenConflictsAndReconcile(
 
     const startedAuthEpoch = useAuthStore.getState().authEpoch
     const startedUserId = useAuthStore.getState().user?.id ?? null
+    const queueState = useSyncQueueStore.getState()
     const hadOpenConflicts =
-        (useSyncQueueStore.getState().conflictsByWorkspace[workspaceId]
-            ?.length ?? 0) > 0
+        (queueState.conflictsByWorkspace[workspaceId]?.length ?? 0) > 0 ||
+        queueState.items.some(
+            (item) =>
+                item.workspaceId === workspaceId &&
+                item.type === 'SYNC_STATE' &&
+                item.status === 'conflict'
+        )
 
     const openConflicts = await loadOpenConflicts(workspaceId)
     if (!isSameAuthContext(startedAuthEpoch, startedUserId)) {
@@ -977,6 +1002,7 @@ export async function resolveWorkspaceConflict(
                         .fetchRecoveryEventsRemote(workspaceId, 0)
                 }
 
+                useWorkspaceStateStore.getState().clearMergeDraft(conflict.id)
                 throw new ConflictAlreadyResolvedError(
                     'This conflict was already resolved on the server. Workspace synced to the latest server state.',
                     latestConflict
@@ -1045,7 +1071,8 @@ export async function resolveWorkspaceConflict(
             workspaceId,
             chosenPayload,
             nextVersion,
-            fetchedResolvedSnapshot
+            fetchedResolvedSnapshot,
+            conflict.id
         )
 
     const queue = useSyncQueueStore.getState()

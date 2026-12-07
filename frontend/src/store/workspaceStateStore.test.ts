@@ -2,6 +2,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { openDB } from 'idb'
 import {
+    buildSnapshotPayload,
+    mapSnapshotResponse,
+    resolvePayloadSchemaVersion,
     useWorkspaceStateStore,
     STATE_ENGINE_STORAGE_KEY,
 } from './workspaceStateStore'
@@ -9,6 +12,7 @@ import {
     flushPendingStorageOperations,
     getScopedStorageKey,
     resetDbConnectionForTests,
+    runWithPersistenceSuppressed,
     setActiveStorageScope,
 } from './indexedDbStorage'
 import { useStorageStatusStore } from './storageStatusStore'
@@ -86,6 +90,7 @@ describe('workspaceStateStore', () => {
             recoveryEventsByWorkspace: {},
             recoveryEventPaginationByWorkspace: {},
             pendingEditorWorkspaces: {},
+            mergeDrafts: {},
             recoveryCount: 0,
             isLoadingSnapshots: false,
             snapshotSyncError: null,
@@ -1479,6 +1484,468 @@ describe('workspaceStateStore', () => {
         ).toMatchObject({
             baseServerVersion: 4,
             status: 'pending',
+        })
+    })
+
+    it('preserves v1 snapshots cleanly while capturing, snapshotting, restoring, and rehydrating v2 operational state', async () => {
+        const wsId = 'ws-v2-operational'
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: 'Operational Workspace',
+                    description: 'Test',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'op-ws',
+                    currentServerVersion: 2,
+                    schemaVersion: 1,
+                    role: 'OWNER',
+                    createdAt: '2026-12-01T10:00:00',
+                    updatedAt: '2026-12-01T10:00:00',
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+
+        // 1. Legacy v1 snapshot response maps without upgrading schemaVersion to 2
+        const v1Mapped = mapSnapshotResponse({
+            id: 'snap-v1-compat',
+            workspaceId: wsId,
+            serverVersion: 1,
+            schemaVersion: 1,
+            snapshotJson: {
+                period: '3',
+                notes: 'Legacy v1 notes',
+                scrollY: 95,
+            },
+            reason: 'manual',
+            createdByUserId: ownerAuth.user.id,
+            deviceSessionId: ownerAuth.sessionId,
+            createdAt: '2026-12-01T10:05:00',
+        })
+        expect(v1Mapped.schemaVersion).toBe(1)
+        expect(v1Mapped.workflowStage).toBeUndefined()
+        expect(buildSnapshotPayload(v1Mapped)).toEqual({
+            period: '3',
+            notes: 'Legacy v1 notes',
+            scrollY: 95,
+        })
+        expect(resolvePayloadSchemaVersion(v1Mapped, 1)).toBe(1)
+
+        // 2. Capture full v2 operational state in session
+        useWorkspaceStateStore.getState().updateSession(wsId, {
+            period: '12',
+            notes: 'Drafting Q4 forecast',
+            scrollY: 240,
+            workflowStage: 'review',
+            selectedComponents: {
+                chartMetric: 'orders',
+                selectedRegion: 'North',
+                activeSection: 'analytics',
+            },
+            calculations: {
+                growthAdjustmentPct: 15,
+                targetMarginPct: 28,
+                projectedRevenue: 750000,
+                estimatedMargin: 210000,
+            },
+            uiPosition: {
+                scrollY: 240,
+                notesSelectionStart: 9,
+                notesSelectionEnd: 20,
+            },
+            pendingAction: {
+                type: 'workspace_edit',
+                targetId: wsId,
+                label: 'Reviewing North orders before sign-off',
+            },
+        })
+
+        const sessionV2 = useWorkspaceStateStore.getState().sessions[wsId]
+        expect(sessionV2).toMatchObject({
+            period: '12',
+            notes: 'Drafting Q4 forecast',
+            scrollY: 240,
+            schemaVersion: 2,
+            workflowStage: 'review',
+            selectedComponents: {
+                chartMetric: 'orders',
+                selectedRegion: 'North',
+                activeSection: 'analytics',
+            },
+            calculations: {
+                growthAdjustmentPct: 15,
+                targetMarginPct: 28,
+                projectedRevenue: 750000,
+                estimatedMargin: 210000,
+            },
+            uiPosition: {
+                scrollY: 240,
+                notesSelectionStart: 9,
+                notesSelectionEnd: 20,
+            },
+            pendingAction: {
+                type: 'workspace_edit',
+                targetId: wsId,
+                label: 'Reviewing North orders before sign-off',
+            },
+        })
+
+        // Manual snapshot preserves full v2 state
+        const snapV2 = useWorkspaceStateStore
+            .getState()
+            .createSnapshot(wsId, 'manual')
+        expect(snapV2).not.toBeNull()
+        expect(snapV2?.schemaVersion).toBe(2)
+        expect(snapV2?.workflowStage).toBe('review')
+        expect(snapV2?.selectedComponents).toEqual({
+            chartMetric: 'orders',
+            selectedRegion: 'North',
+            activeSection: 'analytics',
+        })
+
+        // Mutate session, then restore snapV2 -> creates v2 pre-restore backup and restores v2 fields
+        useWorkspaceStateStore.getState().updateSession(wsId, {
+            notes: 'Later edited draft',
+            workflowStage: 'ready',
+            selectedComponents: { chartMetric: 'revenue', selectedRegion: 'West' },
+            calculations: { growthAdjustmentPct: 5, targetMarginPct: 20 },
+        })
+        const restoreRes = useWorkspaceStateStore
+            .getState()
+            .restoreSnapshot(snapV2!.id)
+        expect(restoreRes.ok).toBe(true)
+        expect(restoreRes.backupSnapshot?.workflowStage).toBe('ready')
+        expect(restoreRes.backupSnapshot?.schemaVersion).toBe(2)
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            notes: 'Drafting Q4 forecast',
+            workflowStage: 'review',
+            selectedComponents: {
+                chartMetric: 'orders',
+                selectedRegion: 'North',
+                activeSection: 'analytics',
+            },
+            calculations: {
+                growthAdjustmentPct: 15,
+                targetMarginPct: 28,
+                projectedRevenue: 750000,
+                estimatedMargin: 210000,
+            },
+        })
+
+        // Persists across IndexedDB rehydrate
+        await flushPendingStorageOperations()
+        runWithPersistenceSuppressed(() => {
+            useWorkspaceStateStore.setState({ sessions: {}, snapshots: [] })
+        })
+        await useWorkspaceStateStore.persist.rehydrate()
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            workflowStage: 'review',
+            calculations: { growthAdjustmentPct: 15, targetMarginPct: 28 },
+        })
+
+        // Restoring a v1 snapshot resets v2 operational fields cleanly without upgrading v1
+        useWorkspaceStateStore.setState((state) => ({
+            snapshots: [v1Mapped, ...state.snapshots],
+        }))
+        const restoreV1 = useWorkspaceStateStore
+            .getState()
+            .restoreSnapshot(v1Mapped.id)
+        expect(restoreV1.ok).toBe(true)
+        const sessionAfterV1 = useWorkspaceStateStore.getState().sessions[wsId]
+        expect(sessionAfterV1?.notes).toBe('Legacy v1 notes')
+        expect(sessionAfterV1?.workflowStage).toBeUndefined()
+        expect(sessionAfterV1?.schemaVersion).toBeUndefined()
+    })
+
+    it('persists mergeDrafts across refreshes, retries, and session updates, clearing only on resolution or workspace deletion', async () => {
+        const wsId = 'ws-merge-drafts'
+        const wsOtherId = 'ws-merge-other'
+        const conflictA = 'conflict-a-1'
+        const conflictOther = 'conflict-other-1'
+
+        useAuthStore.getState().setSessionFromAuthResponse(ownerAuth)
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: 'Workspace A',
+                    description: 'Test',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'ws-a',
+                    currentServerVersion: 3,
+                    schemaVersion: 2,
+                    role: 'OWNER',
+                    createdAt: '2026-12-01T10:00:00',
+                    updatedAt: '2026-12-01T10:00:00',
+                    syncStatus: 'synced',
+                },
+                {
+                    id: wsOtherId,
+                    name: 'Workspace B',
+                    description: 'Test',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'ws-b',
+                    currentServerVersion: 2,
+                    schemaVersion: 1,
+                    role: 'OWNER',
+                    createdAt: '2026-12-01T10:00:00',
+                    updatedAt: '2026-12-01T10:00:00',
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+
+        useWorkspaceStateStore.getState().setMergeDraft(conflictA, {
+            workspaceId: wsId,
+            notes: 'In-progress merged analysis notes',
+            workflowStage: 'review',
+            selectedComponents: { chartMetric: 'orders', selectedRegion: 'East' },
+            calculations: { growthAdjustmentPct: 12, targetMarginPct: 26 },
+        })
+        useWorkspaceStateStore.getState().setMergeDraft(conflictOther, {
+            workspaceId: wsOtherId,
+            notes: 'Unrelated workspace merge draft',
+        })
+
+        // Persists across IndexedDB rehydrate
+        await flushPendingStorageOperations()
+        runWithPersistenceSuppressed(() => {
+            useWorkspaceStateStore.setState({ mergeDrafts: {} })
+        })
+        await useWorkspaceStateStore.persist.rehydrate()
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictA]
+        ).toMatchObject({
+            workspaceId: wsId,
+            notes: 'In-progress merged analysis notes',
+            workflowStage: 'review',
+        })
+
+        // Ordinary session edits & failed/empty remote refreshes must NOT clear mergeDrafts
+        useWorkspaceStateStore
+            .getState()
+            .updateSession(wsOtherId, { notes: 'Unrelated edit' })
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response(JSON.stringify({ content: [], page: 0, size: 20, totalElements: 0, totalPages: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+        )
+        await useWorkspaceStateStore.getState().fetchSnapshotsRemote(wsId, 0)
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictA]?.notes
+        ).toBe('In-progress merged analysis notes')
+
+        // Resolving conflictA clears conflictA's mergeDraft while keeping conflictOther intact
+        useWorkspaceStateStore.getState().applyResolvedConflictState(
+            wsId,
+            {
+                period: '12',
+                notes: 'Resolved merged notes',
+                scrollY: 140,
+                workflowStage: 'ready',
+            },
+            4,
+            null,
+            conflictA
+        )
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictA]
+        ).toBeUndefined()
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictOther]?.notes
+        ).toBe('Unrelated workspace merge draft')
+
+        // Removing workspace B clears conflictOther's mergeDraft
+        useWorkspaceStateStore.getState().removeWorkspaceState(wsOtherId)
+        expect(
+            useWorkspaceStateStore.getState().mergeDrafts[conflictOther]
+        ).toBeUndefined()
+    })
+
+    it('protects v2 operational session state from stale v1 snapshots and refreshes stale queued SYNC_STATE payloads', async () => {
+        const wsId = 'ws-v2-protection'
+        useAuthStore.getState().setSessionFromAuthResponse(ownerAuth)
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: 'V2 Protection WS',
+                    description: 'business-analyst · Server v64',
+                    dashboardId: 'business-analyst',
+                    currentServerVersion: 64,
+                    schemaVersion: 2,
+                    role: 'OWNER',
+                    updatedAt: '2026-12-06T12:29:18',
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+
+        // Clean v2 session at v64
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    period: '6',
+                    notes: 'Preserved v2 notes',
+                    scrollY: 120,
+                    lastSaved: '2026-12-06T12:29:18',
+                    baseServerVersion: 64,
+                    localRevision: 5,
+                    schemaVersion: 2,
+                    workflowStage: 'review',
+                    selectedComponents: {
+                        chartMetric: 'orders',
+                        selectedRegion: 'North',
+                    },
+                    calculations: {
+                        growthAdjustmentPct: 14,
+                        targetMarginPct: 26,
+                        projectedRevenue: 548340,
+                        estimatedMargin: 142568,
+                    },
+                    dirty: false,
+                },
+            },
+        })
+
+        // Another client wrote a v1-only snapshot at v65 -> fetchSnapshotsRemote must NOT wipe v2 fields
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () =>
+                new Response(
+                    JSON.stringify({
+                        content: [
+                            {
+                                id: 'snap-v65-v1',
+                                workspaceId: wsId,
+                                serverVersion: 65,
+                                schemaVersion: 1,
+                                snapshotJson: {
+                                    period: '6',
+                                    notes: 'Stale v1 scroll-only notes',
+                                    scrollY: 0,
+                                },
+                                reason: 'sync',
+                                createdByUserId: ownerAuth.user.id,
+                                deviceSessionId: 'other-session',
+                                createdAt: '2026-12-06T12:57:15',
+                            },
+                        ],
+                        page: 0,
+                        size: 20,
+                        totalElements: 1,
+                        totalPages: 1,
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } }
+                )
+            )
+        )
+
+        await useWorkspaceStateStore.getState().fetchSnapshotsRemote(wsId, 0)
+
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            notes: 'Preserved v2 notes',
+            schemaVersion: 2,
+            workflowStage: 'review',
+            selectedComponents: {
+                chartMetric: 'orders',
+                selectedRegion: 'North',
+            },
+            calculations: {
+                growthAdjustmentPct: 14,
+                targetMarginPct: 26,
+            },
+        })
+
+        // If a stale v1 SYNC_STATE item with lower localRevision sits in the queue while session has newer dirty v2 state,
+        // flushSyncQueue reconciliation must upgrade the queued payload to v2 before sending.
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    ...useWorkspaceStateStore.getState().sessions[wsId]!,
+                    baseServerVersion: 65,
+                    localRevision: 10,
+                    dirty: true,
+                },
+            },
+        })
+        useSyncQueueStore.getState().enqueueStateSync(wsId, {
+            baseServerVersion: 65,
+            localRevision: 6,
+            schemaVersion: 1,
+            payload: {
+                period: '6',
+                notes: 'Stale queued v1',
+                scrollY: 0,
+            },
+        })
+
+        let sentSyncBody: Record<string, unknown> | null = null
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input, init) => {
+                const url = String(input)
+                if (url.endsWith(`/v1/workspaces/${wsId}/sync`)) {
+                    sentSyncBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+                        string,
+                        unknown
+                    >
+                    return new Response(
+                        JSON.stringify({
+                            syncOperationId: 'sync-v66-upgraded',
+                            workspaceId: wsId,
+                            idempotencyKey: sentSyncBody.idempotencyKey,
+                            outcome: 'SUCCESS',
+                            responseStatus: 200,
+                            baseServerVersion: 65,
+                            localRevision: 10,
+                            resultingServerVersion: 66,
+                            schemaVersion: 2,
+                            snapshotId: 'snap-v66-upgraded',
+                            snapshot: {
+                                id: 'snap-v66-upgraded',
+                                workspaceId: wsId,
+                                serverVersion: 66,
+                                schemaVersion: 2,
+                                snapshotJson: sentSyncBody.snapshotJson,
+                                reason: 'sync',
+                                createdByUserId: ownerAuth.user.id,
+                                deviceSessionId: ownerAuth.sessionId,
+                                createdAt: '2026-12-07T01:40:00',
+                            },
+                            conflict: null,
+                            createdAt: '2026-12-07T01:40:00',
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    )
+                }
+                return new Response('{}', { status: 404 })
+            })
+        )
+
+        await flushSyncQueue(wsId)
+
+        expect(sentSyncBody).toMatchObject({
+            localRevision: 10,
+            schemaVersion: 2,
+            snapshotJson: {
+                notes: 'Preserved v2 notes',
+                workflowStage: 'review',
+                selectedComponents: {
+                    chartMetric: 'orders',
+                    selectedRegion: 'North',
+                },
+                calculations: {
+                    growthAdjustmentPct: 14,
+                    targetMarginPct: 26,
+                },
+            },
+        })
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            baseServerVersion: 66,
+            schemaVersion: 2,
+            dirty: false,
         })
     })
 })

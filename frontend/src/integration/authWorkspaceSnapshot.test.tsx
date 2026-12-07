@@ -4,7 +4,9 @@ import {
     screen,
     fireEvent,
     waitFor,
+    within,
 } from '@testing-library/react'
+import { openDB } from 'idb'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import LoginPage from '../pages/LoginPage'
 import RegisterPage from '../pages/RegisterPage'
@@ -28,9 +30,25 @@ import {
     SYNC_QUEUE_STORAGE_KEY,
     useSyncQueueStore,
 } from '../store/syncQueueStore'
+import {
+    NAVIGATION_STORAGE_KEY,
+    useNavigationStore,
+} from '../store/navigationStore'
+import {
+    flushPendingStorageOperations,
+    getScopedStorageKey,
+    resetStorageScopeForTests,
+} from '../store/indexedDbStorage'
 import { resetApiClientForTests } from '../api/client'
 import { resetSyncEngineForTests } from '../services/syncEngine'
-import type { AuthResponse, UserResponse, WorkspaceResponse } from '../api/types'
+import type {
+    AuthResponse,
+    ConflictResponse,
+    DeviceSessionResponse,
+    UserResponse,
+    WorkspaceResponse,
+    WorkspaceSnapshotResponse,
+} from '../api/types'
 
 const mockUser: UserResponse = {
     id: '11111111-1111-1111-1111-111111111111',
@@ -80,6 +98,7 @@ describe('Milestone 4 auth, workspace, and snapshot integration', () => {
     beforeEach(() => {
         resetApiClientForTests()
         resetSyncEngineForTests()
+        resetStorageScopeForTests()
         window.localStorage.removeItem(AUTH_STORAGE_KEY)
         fetchMock.mockReset()
         vi.stubGlobal('fetch', fetchMock)
@@ -120,6 +139,7 @@ describe('Milestone 4 auth, workspace, and snapshot integration', () => {
         })
 
         useSyncQueueStore.getState().resetForTests()
+        useNavigationStore.getState().resetForAccountTransition()
 
         useStorageStatusStore
             .getState()
@@ -130,6 +150,9 @@ describe('Milestone 4 auth, workspace, and snapshot integration', () => {
         useStorageStatusStore
             .getState()
             .resetKeyForTests(SYNC_QUEUE_STORAGE_KEY, true)
+        useStorageStatusStore
+            .getState()
+            .resetKeyForTests(NAVIGATION_STORAGE_KEY, true)
     })
 
     afterEach(() => {
@@ -1571,5 +1594,1334 @@ describe('Milestone 4 auth, workspace, and snapshot integration', () => {
                 screen.getAllByText('Historical v2 baseline notes').length
             ).toBeGreaterThanOrEqual(1)
         })
+    })
+
+    it('P1 Batch 2: manages active device sessions (loading, error/retry, empty, self-revoke protection, concurrent revoke guard)', async () => {
+        useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+
+        const otherSessionId = '33333333-3333-3333-3333-333333333333'
+        const activeSessions: DeviceSessionResponse[] = [
+            {
+                id: mockAuthResponse.sessionId,
+                deviceLabel: 'Laptop Chrome',
+                lastSeenAt: '2026-12-06T10:00:00.000Z',
+                expiresAt: '2027-01-05T10:00:00.000Z',
+                createdAt: '2026-12-01T10:00:00.000Z',
+                currentSession: true,
+            },
+            {
+                id: otherSessionId,
+                deviceLabel: 'Workstation Firefox',
+                lastSeenAt: '2026-12-06T09:15:00.000Z',
+                expiresAt: '2027-01-04T09:15:00.000Z',
+                createdAt: '2026-12-02T09:15:00.000Z',
+                currentSession: false,
+            },
+        ]
+
+        let sessionsAttempt = 0
+        let resolveFirstSessions!: (res: Response) => void
+        const firstSessionsDeferred = new Promise<Response>((resolve) => {
+            resolveFirstSessions = resolve
+        })
+        let resolveDelete!: (res: Response) => void
+        const deleteDeferred = new Promise<Response>((resolve) => {
+            resolveDelete = resolve
+        })
+        let deleteCallCount = 0
+
+        fetchMock.mockImplementation((input, init) => {
+            const url = String(input)
+            if (url.includes('/v1/workspaces?')) {
+                return Promise.resolve(
+                    jsonResponse({
+                        content: [],
+                        page: 0,
+                        size: 12,
+                        totalElements: 0,
+                        totalPages: 0,
+                    })
+                )
+            }
+            if (url.endsWith('/v1/auth/sessions')) {
+                sessionsAttempt += 1
+                if (sessionsAttempt === 1) {
+                    return firstSessionsDeferred
+                }
+                if (sessionsAttempt === 2) {
+                    return Promise.resolve(jsonResponse([]))
+                }
+                return Promise.resolve(jsonResponse(activeSessions))
+            }
+            if (
+                url.endsWith(`/v1/auth/sessions/${otherSessionId}`) &&
+                init?.method === 'DELETE'
+            ) {
+                deleteCallCount += 1
+                return deleteDeferred
+            }
+            return Promise.resolve(jsonResponse({}, 404))
+        })
+
+        renderTestApp(['/'])
+
+        const sessionsRegion = await screen.findByRole('region', {
+            name: /active device sessions/i,
+        })
+
+        // 1. Loading state
+        expect(
+            within(sessionsRegion).getByText(/loading active device sessions/i)
+        ).toBeInTheDocument()
+
+        // 2. Error + Retry state
+        resolveFirstSessions(
+            jsonResponse({ message: 'Session service temporarily unavailable' }, 500)
+        )
+        await waitFor(() => {
+            expect(within(sessionsRegion).getByRole('alert')).toHaveTextContent(
+                'Session service temporarily unavailable'
+            )
+        })
+
+        // 3. Retry -> Empty state
+        fireEvent.click(
+            within(sessionsRegion).getByRole('button', { name: /^retry$/i })
+        )
+        await waitFor(() => {
+            expect(
+                within(sessionsRegion).getByText(
+                    /no active device sessions found/i
+                )
+            ).toBeInTheDocument()
+        })
+
+        // 4. Refresh -> Populated sessions with current-device protection & single Revoke Session
+        fireEvent.click(
+            within(sessionsRegion).getByRole('button', { name: /^refresh$/i })
+        )
+        await waitFor(() => {
+            expect(
+                within(sessionsRegion).getByText('Laptop Chrome')
+            ).toBeInTheDocument()
+        })
+        expect(
+            within(sessionsRegion).getByText('Current device')
+        ).toBeInTheDocument()
+        expect(
+            within(sessionsRegion).getByText(/use logout to sign out/i)
+        ).toBeInTheDocument()
+        expect(
+            within(sessionsRegion).getByText('Workstation Firefox')
+        ).toBeInTheDocument()
+
+        const revokeButtons = within(sessionsRegion).getAllByRole('button', {
+            name: /revoke session/i,
+        })
+        expect(revokeButtons).toHaveLength(1)
+
+        // 5. Duplicate/in-flight revoke protection -> double click triggers DELETE only once
+        fireEvent.click(revokeButtons[0]!)
+        fireEvent.click(
+            within(sessionsRegion).getByRole('button', { name: /revoking/i })
+        )
+        expect(deleteCallCount).toBe(1)
+        expect(
+            within(sessionsRegion).getByRole('button', { name: /revoking/i })
+        ).toBeDisabled()
+
+        resolveDelete(
+            jsonResponse({
+                message: 'Device session revoked',
+                sessionId: otherSessionId,
+            })
+        )
+
+        await waitFor(() => {
+            expect(
+                within(sessionsRegion).queryByText('Workstation Firefox')
+            ).not.toBeInTheDocument()
+        })
+        expect(within(sessionsRegion).getByRole('status')).toHaveTextContent(
+            /revoked access for workstation firefox/i
+        )
+    })
+
+    it('P1 Batch 2: handles external session revocation 401 gracefully and preserves account-scoped IndexedDB data', async () => {
+        const wsId = '44444444-4444-4444-4444-444444444444'
+        const preservationUserId = '55555555-5555-5555-5555-555555555555'
+        const preservationUser: UserResponse = {
+            ...mockUser,
+            id: preservationUserId,
+            email: 'preserve@flowback.dev',
+        }
+        const preservationAuth: AuthResponse = {
+            ...mockAuthResponse,
+            user: preservationUser,
+            sessionId: '66666666-6666-6666-6666-666666666666',
+        }
+
+        let sessionRevokedExternally = false
+
+        fetchMock.mockImplementation(async (input) => {
+            const url = String(input)
+            if (url.endsWith('/v1/auth/login')) {
+                return jsonResponse(preservationAuth, 200)
+            }
+            if (url.endsWith('/v1/auth/refresh')) {
+                return jsonResponse(
+                    { message: 'Device session has been revoked' },
+                    401
+                )
+            }
+            if (url.endsWith('/v1/auth/sessions')) {
+                if (sessionRevokedExternally) {
+                    return jsonResponse({ message: 'Unauthorized' }, 401)
+                }
+                return jsonResponse([
+                    {
+                        id: preservationAuth.sessionId,
+                        deviceLabel: 'Open Browser',
+                        lastSeenAt: '2026-12-06T10:00:00.000Z',
+                        expiresAt: '2027-01-05T10:00:00.000Z',
+                        createdAt: '2026-12-01T10:00:00.000Z',
+                        currentSession: true,
+                    },
+                ])
+            }
+            if (url.includes('/v1/workspaces?')) {
+                if (sessionRevokedExternally) {
+                    return jsonResponse({ message: 'Unauthorized' }, 401)
+                }
+                return jsonResponse({
+                    content: [
+                        {
+                            id: wsId,
+                            name: 'Preserved Local Board',
+                            dashboardId: 'sales-analytics',
+                            clientSlug: 'preserved-local',
+                            currentServerVersion: 2,
+                            schemaVersion: 2,
+                            role: 'OWNER',
+                            createdAt: '2026-12-01T10:00:00',
+                            updatedAt: '2026-12-06T10:00:00',
+                        },
+                    ],
+                    page: 0,
+                    size: 12,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        // 1. User logs in cleanly and records unsynced local operational edits
+        await useAuthStore.getState().login(preservationUser.email, 'StrongPass123!')
+        await useWorkspaceStore.getState().fetchWorkspaces(0, 12)
+        useWorkspaceStateStore.getState().updateSession(wsId, {
+            notes: 'Important unsynced notes surviving revoke',
+            workflowStage: 'review',
+        })
+        await flushPendingStorageOperations()
+
+        // 2. External revocation occurs while browser is open -> 401 on API + refresh
+        sessionRevokedExternally = true
+        renderTestApp(['/'])
+
+        await waitFor(() => {
+            expect(useAuthStore.getState().isAuthenticated).toBe(false)
+            expect(
+                screen.getByRole('heading', { name: /sign in/i })
+            ).toBeInTheDocument()
+        })
+
+        // 3. Verify account-scoped IndexedDB data for this user remains preserved on disk
+        await flushPendingStorageOperations()
+        const db = await openDB('flowback-storage', 1)
+        const rawWorkspaces = (await db.get(
+            'zustand',
+            getScopedStorageKey(WORKSPACES_STORAGE_KEY, preservationUserId)
+        )) as string
+        const rawState = (await db.get(
+            'zustand',
+            getScopedStorageKey(STATE_ENGINE_STORAGE_KEY, preservationUserId)
+        )) as string
+        db.close()
+
+        expect(rawWorkspaces).toContain('Preserved Local Board')
+        expect(rawState).toContain('Important unsynced notes surviving revoke')
+
+        // 4. Logging back into the same account restores persisted local notes intact
+        sessionRevokedExternally = false
+        await useAuthStore.getState().login(preservationUser.email, 'StrongPass123!')
+        expect(
+            useWorkspaceStateStore.getState().sessions[wsId]?.notes
+        ).toBe('Important unsynced notes surviving revoke')
+    })
+
+    it('P1 Batch 2: surfaces Continue from Cloud on second device for latest synced workspace, recovers v2 and v1 states, and handles hydration failures safely', async () => {
+        const wsOlderId = '77770001-1111-1111-1111-111111111111'
+        const wsNewestV2Id = '77770002-2222-2222-2222-222222222222'
+        const wsV1Id = '77770003-3333-3333-3333-333333333333'
+
+        const wsOlder: WorkspaceResponse = {
+            id: wsOlderId,
+            name: 'Older Synced Workspace',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'older-ws',
+            currentServerVersion: 2,
+            schemaVersion: 1,
+            role: 'OWNER',
+            createdAt: '2026-12-01T10:00:00',
+            updatedAt: '2026-12-05T10:00:00.000Z',
+        }
+        const wsNewestV2: WorkspaceResponse = {
+            id: wsNewestV2Id,
+            name: 'Newest Cloud Strategy',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'newest-cloud',
+            currentServerVersion: 4,
+            schemaVersion: 2,
+            role: 'OWNER',
+            createdAt: '2026-12-02T10:00:00',
+            updatedAt: '2026-12-06T11:30:00.000Z',
+        }
+        const wsLegacyV1: WorkspaceResponse = {
+            id: wsV1Id,
+            name: 'Legacy V1 Cloud Board',
+            dashboardId: 'sales-analytics',
+            clientSlug: 'legacy-v1',
+            currentServerVersion: 3,
+            schemaVersion: 1,
+            role: 'OWNER',
+            createdAt: '2026-12-01T10:00:00',
+            updatedAt: '2026-12-04T10:00:00.000Z',
+        }
+
+        let failNewestSnapshots = false
+
+        fetchMock.mockImplementation(async (input) => {
+            const url = String(input)
+            if (url.endsWith('/v1/auth/sessions')) {
+                return jsonResponse([
+                    {
+                        id: mockAuthResponse.sessionId,
+                        deviceLabel: 'Device B Browser',
+                        lastSeenAt: '2026-12-06T11:35:00.000Z',
+                        expiresAt: '2027-01-05T11:35:00.000Z',
+                        createdAt: '2026-12-06T11:30:00.000Z',
+                        currentSession: true,
+                    },
+                ])
+            }
+            if (url.includes('/v1/workspaces?')) {
+                return jsonResponse({
+                    content: [wsOlder, wsNewestV2, wsLegacyV1],
+                    page: 0,
+                    size: 12,
+                    totalElements: 3,
+                    totalPages: 1,
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsNewestV2Id}`)) {
+                return jsonResponse(wsNewestV2)
+            }
+            if (url.endsWith(`/v1/workspaces/${wsV1Id}`)) {
+                return jsonResponse(wsLegacyV1)
+            }
+            if (url.includes(`/v1/workspaces/${wsNewestV2Id}/snapshots`)) {
+                if (failNewestSnapshots) {
+                    return jsonResponse(
+                        { message: 'Cloud snapshot service unavailable' },
+                        500
+                    )
+                }
+                return jsonResponse({
+                    content: [
+                        {
+                            id: 'snap-cloud-v2-4',
+                            workspaceId: wsNewestV2Id,
+                            serverVersion: 4,
+                            schemaVersion: 2,
+                            snapshotJson: {
+                                period: '12',
+                                notes: 'Synced v2 strategy notes',
+                                scrollY: 140,
+                                workflowStage: 'ready',
+                                selectedComponents: {
+                                    chartMetric: 'orders',
+                                    selectedRegion: 'East',
+                                },
+                                calculations: {
+                                    growthAdjustmentPct: 16,
+                                    targetMarginPct: 28,
+                                    projectedRevenue: 874640,
+                                    estimatedMargin: 244899,
+                                },
+                                pendingAction: {
+                                    type: 'workspace_edit',
+                                    targetId: wsNewestV2Id,
+                                    label: 'Cross-device v2 follow-up',
+                                },
+                            },
+                            reason: 'manual',
+                            createdByUserId: mockUser.id,
+                            deviceSessionId: 'other-device-session',
+                            createdAt: '2026-12-06T11:30:00.000Z',
+                        },
+                    ],
+                    page: 0,
+                    size: 20,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsV1Id}/snapshots`)) {
+                return jsonResponse({
+                    content: [
+                        {
+                            id: 'snap-cloud-v1-3',
+                            workspaceId: wsV1Id,
+                            serverVersion: 3,
+                            schemaVersion: 1,
+                            snapshotJson: {
+                                period: '3',
+                                notes: 'Legacy v1 synced notes',
+                                scrollY: 160,
+                            },
+                            reason: 'manual',
+                            createdByUserId: mockUser.id,
+                            deviceSessionId: 'other-device-session',
+                            createdAt: '2026-12-04T10:00:00.000Z',
+                        },
+                    ],
+                    page: 0,
+                    size: 20,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            if (url.includes('/conflicts') || url.includes('/recovery-events')) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        // Fresh Device B authenticated state with empty IndexedDB & no lastVisitedRoute
+        useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+        const deviceBDash = renderTestApp(['/'])
+
+        const cloudRegion = await screen.findByRole('region', {
+            name: /continue from cloud/i,
+        })
+        await waitFor(() => {
+            expect(
+                within(cloudRegion).getByText('Newest Cloud Strategy')
+            ).toBeInTheDocument()
+        })
+
+        // Stays on Dashboard (no auto-redirect), selects newest updated synced workspace, and shows synced-only honesty copy
+        expect(screen.getByText('Dashboard Overview')).toBeInTheDocument()
+        expect(cloudRegion).toHaveTextContent('Server v4')
+        expect(cloudRegion).toHaveTextContent('Schema v2')
+        expect(cloudRegion).toHaveTextContent(
+            /unsynced offline edits on other devices remain local until synced/i
+        )
+        expect(
+            within(cloudRegion).queryByText('Older Synced Workspace')
+        ).not.toBeInTheDocument()
+
+        // Open Cloud Workspace -> hydrates full v2 operational state onto Device B
+        fireEvent.click(
+            within(cloudRegion).getByRole('button', {
+                name: /open cloud workspace/i,
+            })
+        )
+
+        await waitFor(() => {
+            expect(screen.getByLabelText('Analyst Notes')).toHaveValue(
+                'Synced v2 strategy notes'
+            )
+        })
+        expect(screen.getByLabelText('Workflow stage')).toHaveValue('ready')
+        expect(
+            screen.getByRole('button', { name: /^orders$/i })
+        ).toHaveAttribute('aria-pressed', 'true')
+        expect(
+            screen.getByRole('button', { name: /^east$/i })
+        ).toHaveAttribute('aria-pressed', 'true')
+        expect(screen.getByLabelText(/growth adjustment \(%\)/i)).toHaveValue(
+            16
+        )
+        expect(screen.getByLabelText(/target margin \(%\)/i)).toHaveValue(28)
+        expect(
+            screen.getByRole('status', { name: /pending workflow action/i })
+        ).toHaveTextContent('Cross-device v2 follow-up')
+        deviceBDash.unmount()
+
+        // Reset session to check v1 backward compatibility recovery on fresh Device B
+        useWorkspaceStateStore.getState().resetForAccountTransition()
+        const v1View = renderTestApp([`/workspace/${wsV1Id}`])
+
+        await waitFor(() => {
+            expect(screen.getByLabelText('Analyst Notes')).toHaveValue(
+                'Legacy v1 synced notes'
+            )
+        })
+        expect(screen.getByLabelText('Analytics period')).toHaveValue('3')
+        expect(
+            useWorkspaceStateStore.getState().sessions[wsV1Id]?.schemaVersion
+        ).toBeUndefined()
+        expect(
+            useWorkspaceStateStore.getState().sessions[wsV1Id]?.scrollY
+        ).toBe(160)
+        expect(
+            useWorkspaceStateStore.getState().sessions[wsV1Id]?.workflowStage
+        ).toBeUndefined()
+        v1View.unmount()
+
+        // Verify cloud hydration failure shows Retry Cloud Recovery without overwriting unsynced local notes
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsNewestV2Id]: {
+                    period: '6',
+                    notes: 'Unsynced offline draft must survive failure',
+                    scrollY: 0,
+                    lastSaved: '2026-12-06T11:40:00.000Z',
+                    baseServerVersion: 4,
+                    localRevision: 1,
+                    dirty: true,
+                },
+            },
+        })
+        failNewestSnapshots = true
+
+        renderTestApp([`/workspace/${wsNewestV2Id}`])
+
+        await waitFor(() => {
+            expect(screen.getByRole('alert')).toHaveTextContent(
+                /cloud snapshot service unavailable/i
+            )
+        })
+        expect(screen.getByLabelText('Analyst Notes')).toHaveValue(
+            'Unsynced offline draft must survive failure'
+        )
+
+        failNewestSnapshots = false
+        fireEvent.click(
+            screen.getByRole('button', { name: /retry cloud recovery/i })
+        )
+
+        await waitFor(() => {
+            expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+        })
+        expect(screen.getByLabelText('Analyst Notes')).toHaveValue(
+            'Unsynced offline draft must survive failure'
+        )
+    })
+
+    it('reconciles mount-time remote conflict resolution and restores server v2 notes and calculations', async () => {
+        const wsId = '77777777-1111-2222-3333-444444444444'
+        const conflictId = '77777777-aaaa-bbbb-cccc-555555555555'
+        const resolvedSnapId = '77777777-dddd-eeee-ffff-666666666666'
+
+        const openConflict: ConflictResponse = {
+            id: conflictId,
+            workspaceId: wsId,
+            syncOperationId: '77777777-0000-0000-0000-111111111111',
+            baseServerVersion: 58,
+            serverVersion: 59,
+            serverSnapshotId: '77777777-0000-0000-0000-222222222222',
+            serverSnapshotJson: {
+                period: '6',
+                notes: 'Old Server v59 notes',
+                scrollY: 0,
+            },
+            clientSnapshotJson: {
+                period: '6',
+                notes: 'Stale local notes',
+                scrollY: 120,
+            },
+            status: 'OPEN',
+            resolutionStrategy: null,
+            resolvedSnapshotId: null,
+            resolvedByUserId: null,
+            createdAt: '2026-12-06T12:02:08',
+            resolvedAt: null,
+        }
+
+        const resolvedV2Snapshot: WorkspaceSnapshotResponse = {
+            id: resolvedSnapId,
+            workspaceId: wsId,
+            serverVersion: 60,
+            schemaVersion: 2,
+            snapshotJson: {
+                period: '6',
+                notes: 'Two-browser recovery test - FlowBack SPECTOV',
+                scrollY: 240,
+                workflowStage: 'review',
+                calculations: {
+                    growthAdjustmentPct: 14.5,
+                    targetMarginPct: 26,
+                    projectedRevenue: 312585,
+                    estimatedMargin: 81272,
+                },
+            },
+            reason: 'conflict_keep_client',
+            createdByUserId: mockUser.id,
+            deviceSessionId: 'chrome-session-id',
+            createdAt: '2026-12-06T12:25:43',
+        }
+
+        useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: 'Cross-Browser Reconcile WS',
+                    description: 'sales-analytics · cross-browser',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'cross-browser',
+                    currentServerVersion: 59,
+                    schemaVersion: 1,
+                    role: 'OWNER',
+                    updatedAt: '2026-12-06T12:02:08',
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    period: '6',
+                    notes: 'Stale local notes',
+                    scrollY: 120,
+                    lastSaved: '2026-12-06T12:02:08',
+                    baseServerVersion: 58,
+                    localRevision: 4,
+                    dirty: true,
+                },
+            },
+            snapshots: [],
+        })
+        useSyncQueueStore.getState().setConflicts(wsId, [openConflict])
+        useSyncQueueStore.getState().enqueueStateSync(wsId, {
+            baseServerVersion: 58,
+            localRevision: 4,
+            schemaVersion: 1,
+            payload: {
+                period: '6',
+                notes: 'Stale local notes',
+                scrollY: 120,
+            },
+        })
+        useSyncQueueStore
+            .getState()
+            .markItemStatus(`state-${wsId}`, 'conflict', 'Open conflict')
+
+        fetchMock.mockImplementation(async (input) => {
+            const url = String(input)
+            if (url.includes(`/v1/workspaces/${wsId}/conflicts`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}/snapshots/latest`)) {
+                return jsonResponse(resolvedV2Snapshot)
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/snapshots`)) {
+                return jsonResponse({
+                    content: [resolvedV2Snapshot],
+                    page: 0,
+                    size: 20,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/recovery-events`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 10,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}`)) {
+                return jsonResponse({
+                    id: wsId,
+                    name: 'Cross-Browser Reconcile WS',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'cross-browser',
+                    currentServerVersion: 60,
+                    schemaVersion: 2,
+                    role: 'OWNER',
+                    createdAt: '2026-12-06T10:00:00',
+                    updatedAt: '2026-12-06T12:25:43',
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        renderTestApp([`/workspace/${wsId}`])
+
+        await waitFor(() => {
+            expect(screen.getByLabelText('Analyst Notes')).toHaveValue(
+                'Two-browser recovery test - FlowBack SPECTOV'
+            )
+        })
+
+        expect(screen.getByLabelText(/growth adjustment \(%\)/i)).toHaveValue(
+            14.5
+        )
+        expect(screen.getByLabelText(/target margin \(%\)/i)).toHaveValue(26)
+        expect(screen.getByLabelText('Workflow stage')).toHaveValue('review')
+        expect(
+            screen.getByText(
+                /active conflict was resolved on another session\. synced to latest server state\./i
+            )
+        ).toBeInTheDocument()
+        expect(
+            screen.queryByText(/sync conflict detected/i)
+        ).not.toBeInTheDocument()
+        expect(
+            screen.queryByText(/saved to indexeddb — pending server sync/i)
+        ).not.toBeInTheDocument()
+        expect(
+            useSyncQueueStore
+                .getState()
+                .items.filter((item) => item.workspaceId === wsId)
+        ).toHaveLength(0)
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            notes: 'Two-browser recovery test - FlowBack SPECTOV',
+            baseServerVersion: 60,
+            schemaVersion: 2,
+            dirty: false,
+        })
+    })
+
+    it('protects dirty local v2 edits when the server version advances', async () => {
+        const wsId = '88888888-1111-2222-3333-444444444444'
+
+        const newerRemoteSnapshot: WorkspaceSnapshotResponse = {
+            id: '88888888-aaaa-bbbb-cccc-111111111111',
+            workspaceId: wsId,
+            serverVersion: 64,
+            schemaVersion: 2,
+            snapshotJson: {
+                period: '6',
+                notes: 'Server v64 notes should not overwrite dirty draft',
+                scrollY: 0,
+                calculations: {
+                    growthAdjustmentPct: 22,
+                    targetMarginPct: 35,
+                    projectedRevenue: 333060,
+                    estimatedMargin: 116571,
+                },
+            },
+            reason: 'sync',
+            createdByUserId: mockUser.id,
+            deviceSessionId: 'other-device-id',
+            createdAt: '2026-12-06T12:29:18',
+        }
+
+        useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: 'Dirty Protection WS',
+                    description: 'sales-analytics · dirty-protect',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'dirty-protect',
+                    currentServerVersion: 60,
+                    schemaVersion: 2,
+                    role: 'OWNER',
+                    updatedAt: '2026-12-06T12:20:00',
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    period: '6',
+                    notes: 'Unsynced offline draft v2',
+                    scrollY: 0,
+                    lastSaved: '2026-12-06T12:21:00',
+                    baseServerVersion: 60,
+                    localRevision: 3,
+                    schemaVersion: 2,
+                    dirty: true,
+                    calculations: {
+                        growthAdjustmentPct: 11,
+                        targetMarginPct: 21,
+                        projectedRevenue: 303030,
+                        estimatedMargin: 63636,
+                    },
+                },
+            },
+            snapshots: [],
+        })
+        useSyncQueueStore.getState().enqueueStateSync(wsId, {
+            baseServerVersion: 60,
+            localRevision: 3,
+            schemaVersion: 2,
+            payload: {
+                period: '6',
+                notes: 'Unsynced offline draft v2',
+                scrollY: 0,
+                calculations: {
+                    growthAdjustmentPct: 11,
+                    targetMarginPct: 21,
+                    projectedRevenue: 303030,
+                    estimatedMargin: 63636,
+                },
+            },
+        })
+
+        fetchMock.mockImplementation(async (input) => {
+            const url = String(input)
+            if (url.includes(`/v1/workspaces/${wsId}/conflicts`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/snapshots`)) {
+                return jsonResponse({
+                    content: [newerRemoteSnapshot],
+                    page: 0,
+                    size: 20,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/recovery-events`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 10,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.endsWith(`/v1/workspaces/${wsId}`)) {
+                return jsonResponse({
+                    id: wsId,
+                    name: 'Dirty Protection WS',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'dirty-protect',
+                    currentServerVersion: 60,
+                    schemaVersion: 2,
+                    role: 'OWNER',
+                    createdAt: '2026-12-06T10:00:00',
+                    updatedAt: '2026-12-06T12:20:00',
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        await flushPendingStorageOperations()
+        renderTestApp([`/workspace/${wsId}`])
+
+        await waitFor(() => {
+            expect(
+                useWorkspaceStore
+                    .getState()
+                    .workspaces.find((w) => w.id === wsId)?.currentServerVersion
+            ).toBe(64)
+        })
+
+        expect(screen.getByLabelText('Analyst Notes')).toHaveValue(
+            'Unsynced offline draft v2'
+        )
+        expect(screen.getByLabelText(/growth adjustment \(%\)/i)).toHaveValue(
+            11
+        )
+        expect(screen.getByLabelText(/target margin \(%\)/i)).toHaveValue(21)
+        expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject({
+            notes: 'Unsynced offline draft v2',
+            dirty: true,
+            baseServerVersion: 60,
+        })
+        await waitFor(() => {
+            expect(
+                screen.getByText(/saved to indexeddb — pending server sync/i)
+            ).toBeInTheDocument()
+        })
+    })
+
+    it('flushes and syncs schemaVersion 2 operational state when editing and immediately navigating away', async () => {
+        const wsId = '99999999-1111-2222-3333-444444444444'
+        const syncedBodies: Array<Record<string, unknown>> = []
+        let serverVersion = 64
+        let serverSchemaVersion = 1
+
+        useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: wsId,
+                    name: 'Immediate Nav V2 WS',
+                    description: 'sales-analytics · immediate-nav',
+                    dashboardId: 'sales-analytics',
+                    clientSlug: 'immediate-nav',
+                    currentServerVersion: 64,
+                    schemaVersion: 1,
+                    role: 'OWNER',
+                    updatedAt: '2026-12-06T12:29:18',
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+        useWorkspaceStateStore.setState({
+            sessions: {
+                [wsId]: {
+                    period: '6',
+                    notes: 'Original v64 notes',
+                    scrollY: 0,
+                    lastSaved: '2026-12-06T12:29:18',
+                    baseServerVersion: 64,
+                    localRevision: 0,
+                    dirty: false,
+                },
+            },
+            snapshots: [],
+        })
+
+        fetchMock.mockImplementation(async (input, init) => {
+            const url = String(input)
+            const method = init?.method ?? 'GET'
+
+            if (url.endsWith(`/v1/workspaces/${wsId}/sync`) && method === 'POST') {
+                const rawBody = JSON.parse(String(init?.body ?? '{}')) as {
+                    idempotencyKey: string
+                    baseServerVersion: number
+                    localRevision: number
+                    schemaVersion: number
+                    snapshotJson: Record<string, unknown>
+                }
+                syncedBodies.push(rawBody)
+                serverVersion = 65
+                serverSchemaVersion = rawBody.schemaVersion
+                const savedSnap: WorkspaceSnapshotResponse = {
+                    id: '99999999-aaaa-bbbb-cccc-111111111111',
+                    workspaceId: wsId,
+                    serverVersion: 65,
+                    schemaVersion: rawBody.schemaVersion,
+                    snapshotJson: rawBody.snapshotJson,
+                    reason: 'sync',
+                    createdByUserId: mockUser.id,
+                    deviceSessionId: mockAuthResponse.sessionId,
+                    createdAt: '2026-12-06T12:35:00',
+                }
+                return jsonResponse({
+                    syncOperationId: '99999999-dddd-eeee-ffff-222222222222',
+                    workspaceId: wsId,
+                    idempotencyKey: rawBody.idempotencyKey,
+                    outcome: 'SUCCESS',
+                    responseStatus: 200,
+                    baseServerVersion: rawBody.baseServerVersion,
+                    localRevision: rawBody.localRevision,
+                    resultingServerVersion: 65,
+                    schemaVersion: rawBody.schemaVersion,
+                    snapshotId: savedSnap.id,
+                    snapshot: savedSnap,
+                    conflict: null,
+                    createdAt: '2026-12-06T12:35:00',
+                })
+            }
+
+            if (url.includes(`/v1/workspaces/${wsId}/conflicts`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/snapshots`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 20,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.includes(`/v1/workspaces/${wsId}/recovery-events`)) {
+                return jsonResponse({
+                    content: [],
+                    page: 0,
+                    size: 10,
+                    totalElements: 0,
+                    totalPages: 0,
+                })
+            }
+            if (url.includes('/v1/auth/sessions')) {
+                return jsonResponse([])
+            }
+            if (url.includes('/v1/workspaces?')) {
+                return jsonResponse({
+                    content: [
+                        {
+                            id: wsId,
+                            name: 'Immediate Nav V2 WS',
+                            dashboardId: 'sales-analytics',
+                            clientSlug: 'immediate-nav',
+                            currentServerVersion: serverVersion,
+                            schemaVersion: serverSchemaVersion,
+                            role: 'OWNER',
+                            createdAt: '2026-12-06T10:00:00',
+                            updatedAt: '2026-12-06T12:35:00',
+                        },
+                    ],
+                    page: 0,
+                    size: 12,
+                    totalElements: 1,
+                    totalPages: 1,
+                })
+            }
+            return jsonResponse({}, 404)
+        })
+
+        renderTestApp([`/workspace/${wsId}`])
+
+        await waitFor(() => {
+            expect(screen.getByText('Immediate Nav V2 WS')).toBeInTheDocument()
+        })
+
+        fireEvent.change(screen.getByLabelText(/growth adjustment \(%\)/i), {
+            target: { value: '15' },
+        })
+        fireEvent.change(screen.getByLabelText(/target margin \(%\)/i), {
+            target: { value: '25' },
+        })
+        fireEvent.change(screen.getByLabelText('Analyst Notes'), {
+            target: { value: 'Two-browser recovery test - FlowBack SPECTOV' },
+        })
+
+        // Navigate away immediately before the 450ms debounce or 1200ms sync timers fire
+        fireEvent.click(
+            screen.getByRole('button', { name: /back to dashboard/i })
+        )
+
+        await waitFor(() => {
+            expect(screen.getByText('Dashboard Overview')).toBeInTheDocument()
+            expect(syncedBodies).toHaveLength(1)
+        })
+
+        expect(syncedBodies[0]).toMatchObject({
+            baseServerVersion: 64,
+            schemaVersion: 2,
+            snapshotJson: {
+                period: '6',
+                notes: 'Two-browser recovery test - FlowBack SPECTOV',
+                calculations: {
+                    growthAdjustmentPct: 15,
+                    targetMarginPct: 25,
+                    projectedRevenue: 553150,
+                    estimatedMargin: 138288,
+                },
+            },
+        })
+
+        await waitFor(() => {
+            expect(
+                useSyncQueueStore
+                    .getState()
+                    .items.filter((item) => item.workspaceId === wsId)
+            ).toHaveLength(0)
+            expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject(
+                {
+                    baseServerVersion: 65,
+                    schemaVersion: 2,
+                    dirty: false,
+                }
+            )
+        })
+    })
+
+    it('ignores unchanged scroll events, syncs genuine scroll and full schema v2 controls, and surfaces Sync Now/Sync History feedback', async () => {
+        const wsId = 'aaaaaaaa-1111-2222-3333-444444444444'
+        const originalScrollDescriptor = Object.getOwnPropertyDescriptor(
+            window,
+            'scrollY'
+        )
+        let mockScrollY = 0
+        Object.defineProperty(window, 'scrollY', {
+            configurable: true,
+            get: () => mockScrollY,
+        })
+
+        try {
+            let failSync = false
+            let failHistory = false
+            const syncedRequests: Array<Record<string, unknown>> = []
+            let nextServerVer = 68
+
+            useAuthStore.getState().setSessionFromAuthResponse(mockAuthResponse)
+            useWorkspaceStore.setState({
+                workspaces: [
+                    {
+                        id: wsId,
+                        name: 'Scroll & Full V2 WS',
+                        description: 'business-analyst · Server v58',
+                        dashboardId: 'business-analyst',
+                        currentServerVersion: 68,
+                        schemaVersion: 1,
+                        role: 'OWNER',
+                        updatedAt: '2026-12-07T01:35:18',
+                        isDemo: false,
+                        syncStatus: 'synced',
+                    },
+                ],
+            })
+            useWorkspaceStateStore.setState({
+                sessions: {
+                    [wsId]: {
+                        period: '6',
+                        notes: 'Stable v68 notes',
+                        scrollY: 0,
+                        lastSaved: '2026-12-07T01:35:18',
+                        baseServerVersion: 68,
+                        localRevision: 191,
+                        dirty: false,
+                    },
+                },
+                snapshots: [],
+            })
+
+            fetchMock.mockImplementation(async (input, init) => {
+                const url = String(input)
+                const method = init?.method ?? 'GET'
+                if (url.endsWith(`/v1/workspaces/${wsId}/sync`) && method === 'POST') {
+                    if (failSync) {
+                        return jsonResponse(
+                            { message: 'Temporary sync rejection' },
+                            503
+                        )
+                    }
+                    const body = JSON.parse(String(init?.body ?? '{}')) as {
+                        idempotencyKey: string
+                        baseServerVersion: number
+                        localRevision: number
+                        schemaVersion: number
+                        snapshotJson: Record<string, unknown>
+                    }
+                    syncedRequests.push(body)
+                    nextServerVer += 1
+                    const snap: WorkspaceSnapshotResponse = {
+                        id: `snap-v${nextServerVer}`,
+                        workspaceId: wsId,
+                        serverVersion: nextServerVer,
+                        schemaVersion: body.schemaVersion,
+                        snapshotJson: body.snapshotJson,
+                        reason: 'sync',
+                        createdByUserId: mockUser.id,
+                        deviceSessionId: mockAuthResponse.sessionId,
+                        createdAt: '2026-12-07T01:45:00',
+                    }
+                    return jsonResponse({
+                        syncOperationId: `op-v${nextServerVer}`,
+                        workspaceId: wsId,
+                        idempotencyKey: body.idempotencyKey,
+                        outcome: 'SUCCESS',
+                        responseStatus: 200,
+                        baseServerVersion: body.baseServerVersion,
+                        localRevision: body.localRevision,
+                        resultingServerVersion: nextServerVer,
+                        schemaVersion: body.schemaVersion,
+                        snapshotId: snap.id,
+                        snapshot: snap,
+                        conflict: null,
+                        createdAt: '2026-12-07T01:45:00',
+                    })
+                }
+                if (url.includes(`/v1/workspaces/${wsId}/snapshots`)) {
+                    if (failHistory) {
+                        return jsonResponse(
+                            { message: 'History endpoint unreachable' },
+                            503
+                        )
+                    }
+                    return jsonResponse({
+                        content: [],
+                        page: 0,
+                        size: 20,
+                        totalElements: 0,
+                        totalPages: 0,
+                    })
+                }
+                if (url.includes(`/v1/workspaces/${wsId}/conflicts`)) {
+                    return jsonResponse({
+                        content: [],
+                        page: 0,
+                        size: 20,
+                        totalElements: 0,
+                        totalPages: 0,
+                    })
+                }
+                if (url.includes(`/v1/workspaces/${wsId}/recovery-events`)) {
+                    return jsonResponse({
+                        content: [],
+                        page: 0,
+                        size: 10,
+                        totalElements: 0,
+                        totalPages: 0,
+                    })
+                }
+                if (url.endsWith(`/v1/workspaces/${wsId}`)) {
+                    return jsonResponse({
+                        id: wsId,
+                        name: 'Scroll & Full V2 WS',
+                        dashboardId: 'business-analyst',
+                        clientSlug: null,
+                        currentServerVersion: nextServerVer,
+                        schemaVersion: 1,
+                        role: 'OWNER',
+                        createdAt: '2026-12-01T10:00:00',
+                        updatedAt: '2026-12-07T01:35:18',
+                    })
+                }
+                return jsonResponse({}, 404)
+            })
+
+            renderTestApp([`/workspace/${wsId}`])
+
+            await waitFor(() => {
+                expect(screen.getByText('Scroll & Full V2 WS')).toBeInTheDocument()
+            })
+
+            // Wait past initial restoreViewportScroll programmatic RAF frames
+            await new Promise((r) => setTimeout(r, 120))
+
+            // 1. Unchanged scroll (scrollY stays 0) must NOT mark dirty, increment localRevision, or queue SYNC_STATE
+            mockScrollY = 0
+            fireEvent.scroll(window)
+            await new Promise((r) => setTimeout(r, 320))
+
+            expect(useWorkspaceStateStore.getState().sessions[wsId]).toMatchObject(
+                {
+                    scrollY: 0,
+                    localRevision: 191,
+                    dirty: false,
+                }
+            )
+            expect(useSyncQueueStore.getState().items).toHaveLength(0)
+
+            // 2. Genuine scroll change updates session and syncs cleanly
+            mockScrollY = 420
+            fireEvent.scroll(window)
+            await waitFor(
+                () => {
+                    expect(
+                        useWorkspaceStateStore.getState().sessions[wsId]
+                            ?.scrollY
+                    ).toBe(420)
+                },
+                { timeout: 1500 }
+            )
+            await waitFor(
+                () => {
+                    expect(syncedRequests).toHaveLength(1)
+                },
+                { timeout: 2500 }
+            )
+            expect(syncedRequests[0]).toMatchObject({
+                snapshotJson: { scrollY: 420 },
+            })
+
+            // 3. Edit all v2 operational fields; verify Sync Now surfaces error notice when failing, then succeeds with schemaVersion 2
+            failSync = true
+            fireEvent.change(screen.getByLabelText('Workflow stage'), {
+                target: { value: 'ready' },
+            })
+            fireEvent.click(screen.getByRole('button', { name: /^orders$/i }))
+            fireEvent.click(screen.getByRole('button', { name: /^north$/i }))
+            fireEvent.change(
+                screen.getByLabelText(/growth adjustment \(%\)/i),
+                { target: { value: '18' } }
+            )
+            fireEvent.change(screen.getByLabelText(/target margin \(%\)/i), {
+                target: { value: '32' },
+            })
+
+            fireEvent.click(screen.getByRole('button', { name: /sync now/i }))
+            await waitFor(() => {
+                expect(screen.getByRole('alert')).toHaveTextContent(
+                    /sync failed: temporary sync rejection/i
+                )
+            })
+
+            failSync = false
+            fireEvent.click(screen.getByRole('button', { name: /sync now/i }))
+            await waitFor(() => {
+                expect(syncedRequests).toHaveLength(2)
+            })
+
+            expect(syncedRequests[1]).toMatchObject({
+                schemaVersion: 2,
+                snapshotJson: {
+                    workflowStage: 'ready',
+                    selectedComponents: {
+                        chartMetric: 'orders',
+                        selectedRegion: 'North',
+                    },
+                    calculations: {
+                        growthAdjustmentPct: 18,
+                        targetMarginPct: 32,
+                    },
+                },
+            })
+
+            // 4. Sync History provides visible feedback on error and success
+            failHistory = true
+            fireEvent.click(
+                screen.getByRole('button', { name: /sync history/i })
+            )
+            await waitFor(() => {
+                expect(
+                    screen.getByText(/sync history refresh failed:/i)
+                ).toBeInTheDocument()
+            })
+
+            failHistory = false
+            fireEvent.click(
+                screen.getByRole('button', { name: /sync history/i })
+            )
+            await waitFor(() => {
+                expect(
+                    screen.getByText(/history synced \(.*server v/i)
+                ).toBeInTheDocument()
+            })
+        } finally {
+            if (originalScrollDescriptor) {
+                Object.defineProperty(
+                    window,
+                    'scrollY',
+                    originalScrollDescriptor
+                )
+            }
+        }
     })
 })

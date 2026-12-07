@@ -1,6 +1,7 @@
 package com.flowback.service;
 
 import com.flowback.dto.auth.AuthResponse;
+import com.flowback.dto.auth.DeviceSessionResponse;
 import com.flowback.dto.auth.LoginRequest;
 import com.flowback.dto.auth.LogoutResponse;
 import com.flowback.dto.auth.RefreshTokenRequest;
@@ -8,7 +9,9 @@ import com.flowback.dto.auth.RegisterRequest;
 import com.flowback.dto.auth.UserResponse;
 import com.flowback.entity.DeviceSession;
 import com.flowback.entity.User;
+import com.flowback.exception.BadRequestException;
 import com.flowback.exception.DuplicateEmailException;
+import com.flowback.exception.ResourceNotFoundException;
 import com.flowback.exception.UnauthorizedException;
 import com.flowback.repository.DeviceSessionRepository;
 import com.flowback.repository.UserRepository;
@@ -24,6 +27,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -223,6 +227,88 @@ class AuthServiceTest {
         assertThat(currentSession.getRefreshTokenHash()).isNull();
         assertThat(currentSession.getPreviousRefreshTokenHash()).isNull();
         verify(deviceSessionRepository, never()).findAllByUserId(any());
+    }
+
+    @Test
+    void listsOnlyActiveNonRevokedSessionsOwnedByAuthenticatedUser() {
+        User user = activeUser("alice@example.com", "StrongPass123!");
+        DeviceSession currentSession = activeSession(user, "hash-1", null);
+        currentSession.setDeviceLabel("Current Chrome");
+
+        DeviceSession secondDevice = activeSession(user, "hash-2", null);
+        secondDevice.setDeviceLabel("Work Laptop");
+
+        DeviceSession revokedSession = activeSession(user, "hash-3", null);
+        revokedSession.setRevokedAt(LocalDateTime.now(ZoneOffset.UTC).minusMinutes(2));
+
+        DeviceSession expiredSession = activeSession(user, "hash-4", null);
+        expiredSession.setExpiresAt(LocalDateTime.now(ZoneOffset.UTC).minusMinutes(1));
+
+        AuthenticatedPrincipal principal = new AuthenticatedPrincipal(user.getId(), currentSession.getId());
+
+        when(deviceSessionRepository.findByIdAndUserId(currentSession.getId(), user.getId()))
+                .thenReturn(Optional.of(currentSession));
+        when(userRepository.findById(user.getId())).thenReturn(Optional.of(user));
+        when(deviceSessionRepository.findActiveByUserIdOrderByLastSeenAtDesc(any(), any()))
+                .thenReturn(List.of(currentSession, secondDevice, revokedSession, expiredSession));
+
+        List<DeviceSessionResponse> sessions = authService.listActiveSessions(principal);
+
+        assertThat(sessions).hasSize(2);
+        assertThat(sessions.get(0).id()).isEqualTo(currentSession.getId());
+        assertThat(sessions.get(0).currentSession()).isTrue();
+        assertThat(sessions.get(0).deviceLabel()).isEqualTo("Current Chrome");
+        assertThat(sessions.get(1).id()).isEqualTo(secondDevice.getId());
+        assertThat(sessions.get(1).currentSession()).isFalse();
+        assertThat(sessions.get(1).deviceLabel()).isEqualTo("Work Laptop");
+    }
+
+    @Test
+    void revokesOwnedSessionIdempotentlyInvalidatingRefreshAndBlocksSelfOrCrossUserRevoke() {
+        User user = activeUser("alice@example.com", "StrongPass123!");
+        DeviceSession currentSession = activeSession(user, "hash-current", null);
+        String otherRawRefresh = "other-device-refresh-token";
+        String otherRefreshHash = tokenHashService.sha256Hex(otherRawRefresh);
+        DeviceSession otherSession = activeSession(user, otherRefreshHash, "prev-other");
+        AuthenticatedPrincipal principal = new AuthenticatedPrincipal(user.getId(), currentSession.getId());
+
+        // Self-revocation is blocked with BadRequestException
+        when(deviceSessionRepository.findByIdAndUserIdForUpdate(currentSession.getId(), user.getId()))
+                .thenReturn(Optional.of(currentSession));
+        assertThatThrownBy(() -> authService.revokeSession(principal, currentSession.getId()))
+                .isInstanceOf(BadRequestException.class);
+        assertThat(currentSession.getRevokedAt()).isNull();
+
+        // Cross-user or nonexistent session returns ResourceNotFoundException
+        UUID foreignSessionId = UUID.randomUUID();
+        when(deviceSessionRepository.findByIdAndUserIdForUpdate(foreignSessionId, user.getId()))
+                .thenReturn(Optional.empty());
+        assertThatThrownBy(() -> authService.revokeSession(principal, foreignSessionId))
+                .isInstanceOf(ResourceNotFoundException.class);
+
+        // Owned other session revokes cleanly and clears refresh token hashes
+        when(deviceSessionRepository.findByIdAndUserIdForUpdate(otherSession.getId(), user.getId()))
+                .thenReturn(Optional.of(otherSession));
+        when(deviceSessionRepository.save(any(DeviceSession.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        LogoutResponse firstRevoke = authService.revokeSession(principal, otherSession.getId());
+        assertThat(firstRevoke.sessionId()).isEqualTo(otherSession.getId());
+        assertThat(otherSession.getRevokedAt()).isNotNull();
+        assertThat(otherSession.getRevokedReason()).isEqualTo("revoked_by_user");
+        assertThat(otherSession.getRefreshTokenHash()).isNull();
+        assertThat(otherSession.getPreviousRefreshTokenHash()).isNull();
+
+        // Duplicate/concurrent revoke call returns idempotently without modifying revokedReason
+        LogoutResponse duplicateRevoke = authService.revokeSession(principal, otherSession.getId());
+        assertThat(duplicateRevoke.sessionId()).isEqualTo(otherSession.getId());
+        assertThat(duplicateRevoke.message()).contains("already revoked");
+        assertThat(otherSession.getRevokedReason()).isEqualTo("revoked_by_user");
+
+        // Subsequent refresh using the revoked session's refresh token fails with UnauthorizedException
+        when(deviceSessionRepository.findByAnyRefreshTokenHashForUpdate(otherRefreshHash))
+                .thenReturn(Optional.of(otherSession));
+        assertThatThrownBy(() -> authService.refresh(new RefreshTokenRequest(otherRawRefresh)))
+                .isInstanceOf(UnauthorizedException.class);
     }
 
     private User activeUser(String email, String rawPassword) {

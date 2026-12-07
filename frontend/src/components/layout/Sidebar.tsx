@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
     LayoutDashboard,
@@ -8,8 +8,16 @@ import {
     RotateCcw,
     X,
 } from 'lucide-react'
+import {
+    useNavigationStore,
+    type SidebarSectionName,
+} from '../../store/navigationStore'
 
-const navigation = [
+const navigation: Array<{
+    name: SidebarSectionName
+    icon: typeof LayoutDashboard
+    sectionId: string
+}> = [
     { name: 'Overview', icon: LayoutDashboard, sectionId: 'overview-section' },
     {
         name: 'Workspaces',
@@ -35,7 +43,12 @@ interface SidebarProps {
 
 function Sidebar({ mobileOpen = false, onMobileClose }: SidebarProps) {
     const navigate = useNavigate()
-    const [activeItem, setActiveItem] = useState('Overview')
+    const activeItem = useNavigationStore(
+        (state) => state.activeSidebarSection
+    )
+    const setActiveSidebarSection = useNavigationStore(
+        (state) => state.setActiveSidebarSection
+    )
 
     useEffect(() => {
         if (!mobileOpen || !onMobileClose) return
@@ -49,8 +62,8 @@ function Sidebar({ mobileOpen = false, onMobileClose }: SidebarProps) {
         return () => document.removeEventListener('keydown', handleKeyDown)
     }, [mobileOpen, onMobileClose])
 
-    const handleSelect = (name: string, sectionId: string) => {
-        setActiveItem(name)
+    const handleSelect = (name: SidebarSectionName, sectionId: string) => {
+        setActiveSidebarSection(name)
         navigate('/')
         onMobileClose?.()
         if (typeof document !== 'undefined') {

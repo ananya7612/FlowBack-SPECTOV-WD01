@@ -70,14 +70,33 @@ export function canManageWorkspace(role?: string): boolean {
     return role.toUpperCase() === 'OWNER'
 }
 
+export function isGeneratedServerVersionDescription(
+    description: string,
+    dashboardId?: string
+): boolean {
+    const trimmed = description.trim()
+    if (!trimmed) return false
+    if (dashboardId) {
+        const prefix = `${dashboardId} · Server v`
+        if (trimmed.startsWith(prefix)) {
+            return /^\d+$/.test(trimmed.slice(prefix.length))
+        }
+    }
+    return /^.+ · Server v\d+$/.test(trimmed)
+}
+
 export function mapWorkspaceResponse(
     res: WorkspaceResponse,
     existing?: Workspace
 ): Workspace {
-    const existingDescription =
-        existing && !existing.isDemo && existing.description.trim().length > 0
-            ? existing.description
-            : ''
+    const trimmedExistingDesc =
+        existing && !existing.isDemo ? existing.description.trim() : ''
+    const preserveExistingDescription =
+        trimmedExistingDesc.length > 0 &&
+        !isGeneratedServerVersionDescription(
+            trimmedExistingDesc,
+            existing?.dashboardId ?? res.dashboardId
+        )
     const fallbackDescription = res.clientSlug
         ? `${res.dashboardId} · ${res.clientSlug}`
         : `${res.dashboardId} · Server v${res.currentServerVersion}`
@@ -85,7 +104,9 @@ export function mapWorkspaceResponse(
     return {
         id: res.id,
         name: res.name,
-        description: existingDescription || fallbackDescription,
+        description: preserveExistingDescription
+            ? trimmedExistingDesc
+            : fallbackDescription,
         updatedAt: res.updatedAt,
         createdAt: res.createdAt,
         dashboardId: res.dashboardId,
@@ -577,8 +598,19 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                             currentVersion,
                             serverVersion
                         )
+                        const nextDescription =
+                            !item.isDemo &&
+                            !item.clientSlug &&
+                            item.dashboardId &&
+                            isGeneratedServerVersionDescription(
+                                item.description,
+                                item.dashboardId
+                            )
+                                ? `${item.dashboardId} · Server v${nextVersion}`
+                                : item.description
                         return {
                             ...item,
+                            description: nextDescription,
                             currentServerVersion: nextVersion,
                             updatedAt:
                                 serverVersion >= currentVersion && updatedAt

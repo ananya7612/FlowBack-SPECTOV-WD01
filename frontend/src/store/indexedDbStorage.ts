@@ -12,6 +12,7 @@ const SCOPED_LOGICAL_KEYS = new Set([
     'flowback-workspaces',
     'flowback-state-engine',
     'flowback-sync-queue',
+    'flowback-navigation',
 ])
 
 export type StorageScopeMode = 'guest' | 'user' | 'logged-out'

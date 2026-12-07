@@ -32,6 +32,23 @@ OpenSSL:
 openssl rand -base64 32
 ```
 
+### Setting Environment Variables in PowerShell
+
+Before starting the backend, configure the required environment variables in your PowerShell session:
+
+```powershell
+$env:DB_URL = "jdbc:mysql://localhost:3306/flowback_db?serverTimezone=UTC"
+$env:DB_USERNAME = "your_mysql_username"
+$env:DB_PASSWORD = "your_mysql_password"
+$env:FLOWBACK_JWT_SECRET = "paste_your_generated_256_bit_secret"
+$env:FLOWBACK_FLYWAY_ENABLED = "true"
+```
+
+- `FLOWBACK_JWT_SECRET` must be a cryptographically secure generated secret of at least 256 bits (32 bytes); see [Generating a Strong JWT Secret](#generating-a-strong-jwt-secret) above.
+- These environment variables apply only to the current PowerShell session.
+- Never commit real database credentials or JWT secrets to GitHub.
+- Deployment platforms require their own separate environment-variable configuration when deploying the backend.
+
 ## Local Commands
 
 ```powershell

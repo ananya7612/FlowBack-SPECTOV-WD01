@@ -40,10 +40,19 @@ import {
     type Workspace,
 } from '../store/workspaceStore'
 import {
+    VALID_WORKFLOW_STAGES,
+    buildSnapshotPayload,
+    normalizeCalculations,
+    normalizePendingAction,
     normalizePeriod,
     normalizeScrollY,
+    normalizeSelectedComponents,
+    normalizeUiPosition,
+    normalizeWorkflowStage,
+    resolvePayloadSchemaVersion,
     STATE_ENGINE_STORAGE_KEY,
     useWorkspaceStateStore,
+    type ConflictMergeDraft,
     type RestoreSnapshotResult,
     type WorkspaceSession,
     type WorkspaceSnapshot,
@@ -57,22 +66,176 @@ import {
     SYNC_QUEUE_STORAGE_KEY,
     useSyncQueueStore,
 } from '../store/syncQueueStore'
+import { useNavigationStore } from '../store/navigationStore'
 import {
     ConflictAlreadyResolvedError,
     cancelScheduledWorkspaceSync,
     flushSyncQueue,
-    loadOpenConflicts,
+    hasScheduledWorkspaceSync,
     refreshOpenConflictsAndReconcile,
     resolveWorkspaceConflict,
     scheduleWorkspaceSync,
 } from '../services/syncEngine'
-import type { ConflictResponse } from '../api/types'
+import type {
+    CalculationState,
+    ConflictResponse,
+    SelectedComponentsState,
+    UiPositionState,
+    WorkflowStage,
+} from '../api/types'
 import { RecoveryEventsPanel } from '../components/workspace/RecoveryEventsPanel'
 import { ModalDialog } from '../components/common/ModalDialog'
 
 const NOTES_DEBOUNCE_MS = 450
 const SCROLL_THROTTLE_MS = 250
+const CALC_DEBOUNCE_MS = 450
+const CURSOR_DEBOUNCE_MS = 250
 const EMPTY_CONFLICTS: ConflictResponse[] = []
+
+const WORKFLOW_STAGE_LABELS: Record<WorkflowStage, string> = {
+    analysis: 'Analysis',
+    review: 'Review',
+    ready: 'Ready',
+}
+
+function parseOptionalFiniteNumber(raw: string): number | undefined {
+    const trimmed = raw.trim()
+    if (!trimmed) return undefined
+    const parsed = Number(trimmed)
+    return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function computeDerivedCalculations(
+    baseRevenue: number,
+    growthAdjustmentPct?: number,
+    targetMarginPct?: number
+): { projectedRevenue: number; estimatedMargin: number } | undefined {
+    if (
+        growthAdjustmentPct === undefined &&
+        targetMarginPct === undefined
+    ) {
+        return undefined
+    }
+    const growth = growthAdjustmentPct ?? 0
+    const margin = targetMarginPct ?? 0
+    const projectedRevenue = Math.round(baseRevenue * (1 + growth / 100))
+    const estimatedMargin = Math.round(projectedRevenue * (margin / 100))
+    return { projectedRevenue, estimatedMargin }
+}
+
+function getOperationalSummaryParts(
+    source: {
+        workflowStage?: unknown
+        selectedComponents?: unknown
+        calculations?: unknown
+        uiPosition?: unknown
+        pendingAction?: unknown
+    } | null | undefined
+): string[] {
+    if (!source) return []
+    const parts: string[] = []
+    const stage = normalizeWorkflowStage(source.workflowStage)
+    if (stage) {
+        parts.push(`Stage: ${WORKFLOW_STAGE_LABELS[stage]}`)
+    }
+    const components = normalizeSelectedComponents(source.selectedComponents)
+    if (components?.chartMetric) {
+        parts.push(
+            `Chart: ${components.chartMetric === 'orders' ? 'Orders' : 'Revenue'}`
+        )
+    }
+    if (components?.selectedRegion) {
+        parts.push(`Region: ${components.selectedRegion}`)
+    }
+    const calc = normalizeCalculations(source.calculations)
+    if (calc?.growthAdjustmentPct !== undefined) {
+        parts.push(`Growth: ${calc.growthAdjustmentPct}%`)
+    }
+    if (calc?.targetMarginPct !== undefined) {
+        parts.push(`Margin: ${calc.targetMarginPct}%`)
+    }
+    if (calc?.projectedRevenue !== undefined) {
+        parts.push(`Projected: $${calc.projectedRevenue.toLocaleString()}`)
+    }
+    if (calc?.estimatedMargin !== undefined) {
+        parts.push(`Est. Margin: $${calc.estimatedMargin.toLocaleString()}`)
+    }
+    const uiPos = normalizeUiPosition(source.uiPosition)
+    if (
+        uiPos?.notesSelectionStart !== undefined &&
+        uiPos?.notesSelectionEnd !== undefined
+    ) {
+        parts.push(
+            `Cursor: ${uiPos.notesSelectionStart}-${uiPos.notesSelectionEnd}`
+        )
+    }
+    const pending = normalizePendingAction(source.pendingAction)
+    if (pending) {
+        parts.push(`Pending: ${pending.label || pending.type}`)
+    }
+    return parts
+}
+
+function buildDefaultMergeDraft(
+    workspaceId: string,
+    conflict: ConflictResponse
+): Omit<ConflictMergeDraft, 'updatedAt'> {
+    const serverPayload = buildSnapshotPayload(conflict.serverSnapshotJson)
+    const clientPayload = buildSnapshotPayload(conflict.clientSnapshotJson)
+    const defaultNotes = [serverPayload.notes, clientPayload.notes]
+        .filter(Boolean)
+        .join('\n---\n')
+
+    const draft: Omit<ConflictMergeDraft, 'updatedAt'> = {
+        workspaceId,
+        notes: defaultNotes,
+    }
+
+    const mergedStage =
+        clientPayload.workflowStage ?? serverPayload.workflowStage
+    if (mergedStage) {
+        draft.workflowStage = mergedStage
+    }
+
+    const mergedComponents = normalizeSelectedComponents({
+        ...(serverPayload.selectedComponents ?? {}),
+        ...(clientPayload.selectedComponents ?? {}),
+    })
+    if (mergedComponents) {
+        draft.selectedComponents = mergedComponents
+    }
+
+    const mergedCalc = normalizeCalculations({
+        ...(serverPayload.calculations ?? {}),
+        ...(clientPayload.calculations ?? {}),
+    })
+    if (mergedCalc) {
+        const mergePeriod = normalizePeriod(
+            clientPayload.period ?? serverPayload.period
+        )
+        const baseRevenue = monthlyData
+            .slice(-Number(mergePeriod))
+            .reduce((sum, item) => sum + item.revenue, 0)
+        const derived = computeDerivedCalculations(
+            baseRevenue,
+            mergedCalc.growthAdjustmentPct,
+            mergedCalc.targetMarginPct
+        )
+        draft.calculations = {
+            ...mergedCalc,
+            ...(derived ?? {}),
+        }
+    }
+
+    const mergedUiPos = normalizeUiPosition(
+        clientPayload.uiPosition ?? serverPayload.uiPosition
+    )
+    if (mergedUiPos) {
+        draft.uiPosition = mergedUiPos
+    }
+
+    return draft
+}
 
 const monthlyData = [
     { month: 'Jan', revenue: 32000, orders: 420 },
@@ -166,6 +329,14 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         (state) => state.deleteWorkspaceRemote
     )
 
+    const persistedMergeDrafts = useWorkspaceStateStore(
+        (state) => state.mergeDrafts
+    )
+    const setMergeDraft = useWorkspaceStateStore((state) => state.setMergeDraft)
+    const clearMergeDraft = useWorkspaceStateStore(
+        (state) => state.clearMergeDraft
+    )
+
     // Subscribe to the stable snapshots array and filter outside selector
     const allSnapshots = useWorkspaceStateStore((state) => state.snapshots)
     const snapshots = allSnapshots.filter((item) => item.workspaceId === id)
@@ -189,28 +360,65 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         workspaceQueueItems.length > 0 || Boolean(session?.dirty)
 
     const [localNotes, setLocalNotes] = useState(() => session?.notes ?? '')
+    const [growthInput, setGrowthInput] = useState(() =>
+        session?.calculations?.growthAdjustmentPct !== undefined
+            ? String(session.calculations.growthAdjustmentPct)
+            : ''
+    )
+    const [marginInput, setMarginInput] = useState(() =>
+        session?.calculations?.targetMarginPct !== undefined
+            ? String(session.calculations.targetMarginPct)
+            : ''
+    )
+    const [pendingActionInput, setPendingActionInput] = useState(
+        () => session?.pendingAction?.label ?? ''
+    )
     const [hasPendingChanges, setHasPendingChanges] = useState(false)
     const [actionNotice, setActionNotice] = useState<ActionNotice>(null)
+    const [syncHistoryFeedback, setSyncHistoryFeedback] = useState<{
+        type: 'info' | 'error'
+        message: string
+    } | null>(null)
     const [isSavingSnapshot, setIsSavingSnapshot] = useState(false)
+    const [cursorRestoreTick, setCursorRestoreTick] = useState(0)
     const [retryingSnapshotId, setRetryingSnapshotId] = useState<string | null>(
         null
     )
     const [resolvingConflictId, setResolvingConflictId] = useState<
         string | null
     >(null)
-    const [mergeDrafts, setMergeDrafts] = useState<Record<string, string>>({})
 
     // Edit workspace modal state
+    const persistedEditDraft = useNavigationStore(
+        (state) => state.editWorkspaceDrafts[id]
+    )
+    const setEditWorkspaceDraft = useNavigationStore(
+        (state) => state.setEditWorkspaceDraft
+    )
+    const clearEditWorkspaceDraft = useNavigationStore(
+        (state) => state.clearEditWorkspaceDraft
+    )
+    const recordRouteVisit = useNavigationStore(
+        (state) => state.recordRouteVisit
+    )
+
     const [showEditModal, setShowEditModal] = useState(false)
-    const [editName, setEditName] = useState(workspace.name)
+    const [editName, setEditName] = useState(
+        () => persistedEditDraft?.name ?? workspace.name
+    )
     const [editClientSlug, setEditClientSlug] = useState(
-        workspace.clientSlug ?? ''
+        () => persistedEditDraft?.clientSlug ?? workspace.clientSlug ?? ''
     )
     const [editDescription, setEditDescription] = useState(
-        workspace.description
+        () => persistedEditDraft?.description ?? workspace.description
     )
     const [editError, setEditError] = useState<string | null>(null)
     const [isUpdatingWorkspace, setIsUpdatingWorkspace] = useState(false)
+
+    // Record accessible workspace route visit for Resume Where You Left Off
+    useEffect(() => {
+        recordRouteVisit(`/workspace/${encodeURIComponent(id)}`)
+    }, [id, recordRouteVisit])
 
     // Delete confirmation modal state
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
@@ -226,16 +434,40 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         'server' | 'cache' | 'local' | null
     >(null)
 
+    const notesTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+    const pendingRestoreCursorRef = useRef<UiPositionState | null>(null)
     const pendingNotesRef = useRef<string | null>(null)
     const pendingScrollRef = useRef<number | null>(null)
+    const pendingCalcRef = useRef<{
+        growthAdjustmentPct?: number
+        targetMarginPct?: number
+    } | null>(null)
+    const pendingUiPositionRef = useRef<UiPositionState | null>(null)
     const notesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const calcTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const isProgrammaticScrollRef = useRef(false)
     const scrollFrameRef = useRef<number | null>(null)
     const lastAppliedRemoteVersionRef = useRef<number | null>(null)
+    const lastSyncedOperationalKeyRef = useRef<string | null>(
+        session
+            ? JSON.stringify({
+                calculations: session.calculations ?? null,
+                pendingAction: session.pendingAction ?? null,
+            })
+            : null
+    )
     const isDeletedRef = useRef(false)
 
     const period = normalizePeriod(session?.period)
+    const workflowStage: WorkflowStage =
+        normalizeWorkflowStage(session?.workflowStage) ?? 'analysis'
+    const chartMetric: 'revenue' | 'orders' =
+        session?.selectedComponents?.chartMetric === 'orders'
+            ? 'orders'
+            : 'revenue'
+    const selectedRegion = session?.selectedComponents?.selectedRegion ?? null
     const persistenceStatus = storageStatus.writeStatus
     const persistenceError = storageStatus.error
 
@@ -248,7 +480,80 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             clearTimeout(scrollTimerRef.current)
             scrollTimerRef.current = null
         }
+        if (calcTimerRef.current !== null) {
+            clearTimeout(calcTimerRef.current)
+            calcTimerRef.current = null
+        }
+        if (cursorTimerRef.current !== null) {
+            clearTimeout(cursorTimerRef.current)
+            cursorTimerRef.current = null
+        }
     }, [])
+
+    const syncOperationalInputsFromSession = useCallback(
+        (nextSession?: WorkspaceSession) => {
+            setGrowthInput(
+                nextSession?.calculations?.growthAdjustmentPct !== undefined
+                    ? String(nextSession.calculations.growthAdjustmentPct)
+                    : ''
+            )
+            setMarginInput(
+                nextSession?.calculations?.targetMarginPct !== undefined
+                    ? String(nextSession.calculations.targetMarginPct)
+                    : ''
+            )
+            setPendingActionInput(nextSession?.pendingAction?.label ?? '')
+            lastSyncedOperationalKeyRef.current = nextSession
+                ? JSON.stringify({
+                    calculations: nextSession.calculations ?? null,
+                    pendingAction: nextSession.pendingAction ?? null,
+                })
+                : null
+        },
+        []
+    )
+
+    const restoreNotesSelectionIfActive = useCallback(
+        (uiPosition?: UiPositionState) => {
+            const textarea = notesTextareaRef.current
+            if (!textarea) return
+            // Restore cursor/selection only when Analyst Notes already holds focus
+            if (document.activeElement !== textarea) return
+            if (
+                typeof uiPosition?.notesSelectionStart !== 'number' ||
+                typeof uiPosition?.notesSelectionEnd !== 'number'
+            ) {
+                return
+            }
+            pendingRestoreCursorRef.current = uiPosition
+            setCursorRestoreTick((tick) => tick + 1)
+        },
+        []
+    )
+
+    useEffect(() => {
+        const uiPosition = pendingRestoreCursorRef.current
+        if (!uiPosition) return
+        pendingRestoreCursorRef.current = null
+        const textarea = notesTextareaRef.current
+        if (!textarea || document.activeElement !== textarea) return
+        if (
+            typeof uiPosition.notesSelectionStart !== 'number' ||
+            typeof uiPosition.notesSelectionEnd !== 'number'
+        ) {
+            return
+        }
+        const maxLen = textarea.value.length
+        const start = Math.max(
+            0,
+            Math.min(uiPosition.notesSelectionStart, maxLen)
+        )
+        const end = Math.max(
+            start,
+            Math.min(uiPosition.notesSelectionEnd, maxLen)
+        )
+        textarea.setSelectionRange(start, end)
+    }, [localNotes, cursorRestoreTick])
 
     const restoreViewportScroll = useCallback((targetY: number) => {
         if (scrollFrameRef.current !== null) {
@@ -264,42 +569,163 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         })
     }, [])
 
-    const flushPendingChanges = useCallback(() => {
-        clearTimers()
+    const flushPendingChanges = useCallback(
+        (options?: { syncImmediately?: boolean }): boolean => {
+            const syncImmediately = options?.syncImmediately === true
+            const hadScheduledSync = hasScheduledWorkspaceSync(id)
+            clearTimers()
 
-        if (isDeletedRef.current) {
-            pendingNotesRef.current = null
-            pendingScrollRef.current = null
-            setEditorPending(id, false)
-            setHasPendingChanges(false)
-            return
-        }
-
-        const changes: Partial<WorkspaceSession> = {}
-        let hasChanges = false
-
-        if (pendingNotesRef.current !== null) {
-            changes.notes = pendingNotesRef.current
-            pendingNotesRef.current = null
-            hasChanges = true
-        }
-
-        if (pendingScrollRef.current !== null) {
-            changes.scrollY = pendingScrollRef.current
-            pendingScrollRef.current = null
-            hasChanges = true
-        }
-
-        setEditorPending(id, false)
-
-        if (hasChanges) {
-            updateSession(id, changes)
-            if (isAuthenticated && canEdit) {
-                scheduleWorkspaceSync(id)
+            if (isDeletedRef.current) {
+                cancelScheduledWorkspaceSync(id)
+                pendingNotesRef.current = null
+                pendingScrollRef.current = null
+                pendingCalcRef.current = null
+                pendingUiPositionRef.current = null
+                setEditorPending(id, false)
+                setHasPendingChanges(false)
+                return false
             }
+
+            const currentSession = useWorkspaceStateStore.getState().sessions[id]
+            const currentPeriod = normalizePeriod(currentSession?.period)
+            const baseRevenue = monthlyData
+                .slice(-Number(currentPeriod))
+                .reduce((sum, item) => sum + item.revenue, 0)
+
+            const changes: Partial<WorkspaceSession> = {}
+            let hasChanges = false
+
+            if (pendingNotesRef.current !== null) {
+                changes.notes = pendingNotesRef.current
+                pendingNotesRef.current = null
+                hasChanges = true
+            }
+
+            if (pendingScrollRef.current !== null) {
+                const pendingScroll = pendingScrollRef.current
+                pendingScrollRef.current = null
+                const currentScroll = normalizeScrollY(currentSession?.scrollY)
+                const currentUiScroll = currentSession?.uiPosition
+                    ? normalizeScrollY(currentSession.uiPosition.scrollY)
+                    : currentScroll
+                if (
+                    !currentSession ||
+                    pendingScroll !== currentScroll ||
+                    pendingScroll !== currentUiScroll
+                ) {
+                    changes.scrollY = pendingScroll
+                    hasChanges = true
+                }
+            }
+
+            if (pendingCalcRef.current !== null) {
+                const { growthAdjustmentPct, targetMarginPct } =
+                    pendingCalcRef.current
+                pendingCalcRef.current = null
+                const derived = computeDerivedCalculations(
+                    baseRevenue,
+                    growthAdjustmentPct,
+                    targetMarginPct
+                )
+                if (derived) {
+                    const nextCalc: CalculationState = {
+                        ...derived,
+                    }
+                    if (growthAdjustmentPct !== undefined) {
+                        nextCalc.growthAdjustmentPct = growthAdjustmentPct
+                    }
+                    if (targetMarginPct !== undefined) {
+                        nextCalc.targetMarginPct = targetMarginPct
+                    }
+                    changes.calculations = nextCalc
+                } else {
+                    changes.calculations = {}
+                }
+                hasChanges = true
+            }
+
+            if (pendingUiPositionRef.current !== null) {
+                const nextScrollY = normalizeScrollY(
+                    changes.scrollY ??
+                    currentSession?.scrollY ??
+                    pendingUiPositionRef.current.scrollY
+                )
+                changes.uiPosition = {
+                    ...pendingUiPositionRef.current,
+                    scrollY: nextScrollY,
+                }
+                pendingUiPositionRef.current = null
+                hasChanges = true
+            } else if (
+                changes.scrollY !== undefined &&
+                currentSession?.uiPosition
+            ) {
+                changes.uiPosition = {
+                    ...currentSession.uiPosition,
+                    scrollY: changes.scrollY,
+                }
+            }
+
+            setEditorPending(id, false)
+
+            if (hasChanges) {
+                if (changes.calculations !== undefined) {
+                    lastSyncedOperationalKeyRef.current = JSON.stringify({
+                        calculations:
+                            Object.keys(changes.calculations).length > 0
+                                ? changes.calculations
+                                : null,
+                        pendingAction: currentSession?.pendingAction ?? null,
+                    })
+                }
+                updateSession(id, changes)
+            }
+
+            const isOnlineNow =
+                typeof navigator === 'undefined' || navigator.onLine !== false
+
+            if (
+                isAuthenticated &&
+                canEdit &&
+                !workspace.isDemo &&
+                (hasChanges || (syncImmediately && hadScheduledSync))
+            ) {
+                if (syncImmediately) {
+                    cancelScheduledWorkspaceSync(id)
+                    if (isOnlineNow) {
+                        void flushSyncQueue(id)
+                    }
+                } else {
+                    scheduleWorkspaceSync(id)
+                }
+            }
+
+            setHasPendingChanges(false)
+            return hasChanges
+        },
+        [
+            id,
+            clearTimers,
+            setEditorPending,
+            updateSession,
+            isAuthenticated,
+            canEdit,
+            workspace.isDemo,
+        ]
+    )
+
+    // Sync local operational inputs when hydrated/external session changes arrive without active local edits
+    useEffect(() => {
+        if (!session) return
+        if (pendingCalcRef.current !== null) return
+        const serialized = JSON.stringify({
+            calculations: session.calculations ?? null,
+            pendingAction: session.pendingAction ?? null,
+        })
+        if (serialized !== lastSyncedOperationalKeyRef.current) {
+            syncOperationalInputsFromSession(session)
         }
-        setHasPendingChanges(false)
-    }, [id, clearTimers, setEditorPending, updateSession, isAuthenticated, canEdit])
+    }, [session, syncOperationalInputsFromSession])
 
     // Initialize session and restore scroll position once after hydration
     useEffect(() => {
@@ -334,28 +760,94 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             updatedSession &&
             !updatedSession.dirty &&
             pendingNotesRef.current === null &&
+            pendingCalcRef.current === null &&
             (priorLastSaved === null ||
                 updatedVersion > priorVersion ||
                 lastAppliedRemoteVersionRef.current !== updatedVersion)
         ) {
             lastAppliedRemoteVersionRef.current = updatedVersion
             setLocalNotes(updatedSession.notes)
+            syncOperationalInputsFromSession(updatedSession)
+            restoreNotesSelectionIfActive(updatedSession.uiPosition)
             if (pendingScrollRef.current === null) {
                 restoreViewportScroll(updatedSession.scrollY)
             }
         }
-    }, [id, isAuthenticated, workspace.isDemo, fetchSnapshotsRemote, restoreViewportScroll])
-
-    // Fetch backend snapshot history, open conflicts, and recovery events when authenticated
-    useEffect(() => {
-        if (!isAuthenticated || workspace.isDemo) return
-        void loadOpenConflicts(id)
-        void refreshRemoteHistory()
-        void fetchRecoveryEventsRemote(id, 0)
     }, [
         id,
         isAuthenticated,
         workspace.isDemo,
+        fetchSnapshotsRemote,
+        restoreViewportScroll,
+        restoreNotesSelectionIfActive,
+        syncOperationalInputsFromSession,
+    ])
+
+    const applyReconciledSessionToEditor = useCallback(
+        (noticeMessage: string) => {
+            const updatedSession = useWorkspaceStateStore.getState().sessions[id]
+            if (updatedSession) {
+                pendingNotesRef.current = null
+                pendingScrollRef.current = null
+                pendingCalcRef.current = null
+                pendingUiPositionRef.current = null
+                clearTimers()
+                setEditorPending(id, false)
+                setHasPendingChanges(false)
+                lastAppliedRemoteVersionRef.current =
+                    updatedSession.baseServerVersion ?? null
+                setLocalNotes(updatedSession.notes)
+                syncOperationalInputsFromSession(updatedSession)
+                restoreNotesSelectionIfActive(updatedSession.uiPosition)
+                restoreViewportScroll(updatedSession.scrollY)
+            }
+            setActionNotice({
+                type: 'warning',
+                message: noticeMessage,
+            })
+        },
+        [
+            id,
+            clearTimers,
+            setEditorPending,
+            syncOperationalInputsFromSession,
+            restoreNotesSelectionIfActive,
+            restoreViewportScroll,
+        ]
+    )
+
+    // Reconcile remotely resolved conflicts before fetching snapshot history when authenticated
+    useEffect(() => {
+        if (!isAuthenticated || workspace.isDemo) return
+        let cancelled = false
+
+        const initializeRemoteWorkspaceState = async () => {
+            const { reconciledRemoteResolution } =
+                await refreshOpenConflictsAndReconcile(id)
+            if (cancelled) return
+
+            if (reconciledRemoteResolution) {
+                applyReconciledSessionToEditor(
+                    'Active conflict was resolved on another session. Synced to latest server state.'
+                )
+                return
+            }
+
+            await refreshRemoteHistory()
+            if (!cancelled) {
+                void fetchRecoveryEventsRemote(id, 0)
+            }
+        }
+
+        void initializeRemoteWorkspaceState()
+        return () => {
+            cancelled = true
+        }
+    }, [
+        id,
+        isAuthenticated,
+        workspace.isDemo,
+        applyReconciledSessionToEditor,
         refreshRemoteHistory,
         fetchRecoveryEventsRemote,
     ])
@@ -374,22 +866,9 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             if (cancelled) return
 
             if (reconciledRemoteResolution) {
-                const updatedSession =
-                    useWorkspaceStateStore.getState().sessions[id]
-                if (updatedSession) {
-                    pendingNotesRef.current = null
-                    pendingScrollRef.current = null
-                    clearTimers()
-                    setEditorPending(id, false)
-                    setHasPendingChanges(false)
-                    setLocalNotes(updatedSession.notes)
-                    restoreViewportScroll(updatedSession.scrollY)
-                }
-                setActionNotice({
-                    type: 'warning',
-                    message:
-                        'Active conflict was resolved on another session. Synced to latest server state.',
-                })
+                applyReconciledSessionToEditor(
+                    'Active conflict was resolved on another session. Synced to latest server state.'
+                )
                 return
             }
 
@@ -419,9 +898,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         id,
         isAuthenticated,
         workspace.isDemo,
-        clearTimers,
-        setEditorPending,
-        restoreViewportScroll,
+        applyReconciledSessionToEditor,
         refreshRemoteHistory,
     ])
 
@@ -440,7 +917,35 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     const nextScroll = pendingScrollRef.current
                     if (nextScroll !== null) {
                         pendingScrollRef.current = null
-                        updateSession(id, { scrollY: nextScroll })
+                        const currentSession =
+                            useWorkspaceStateStore.getState().sessions[id]
+                        const currentScroll = normalizeScrollY(
+                            currentSession?.scrollY
+                        )
+                        const currentUiScroll = currentSession?.uiPosition
+                            ? normalizeScrollY(currentSession.uiPosition.scrollY)
+                            : currentScroll
+                        if (
+                            currentSession &&
+                            nextScroll === currentScroll &&
+                            nextScroll === currentUiScroll
+                        ) {
+                            return
+                        }
+                        if (currentSession?.uiPosition) {
+                            updateSession(id, {
+                                scrollY: nextScroll,
+                                uiPosition: {
+                                    ...currentSession.uiPosition,
+                                    scrollY: nextScroll,
+                                },
+                            })
+                        } else {
+                            updateSession(id, { scrollY: nextScroll })
+                        }
+                        if (isAuthenticated && !workspace.isDemo) {
+                            scheduleWorkspaceSync(id)
+                        }
                     }
                 }, SCROLL_THROTTLE_MS)
             }
@@ -451,18 +956,24 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         return () => {
             window.removeEventListener('scroll', handleScroll)
         }
-    }, [id, isWorkspaceEditable, updateSession])
+    }, [
+        id,
+        isWorkspaceEditable,
+        isAuthenticated,
+        workspace.isDemo,
+        updateSession,
+    ])
 
     // Flush pending edits on tab hide, page unload, or component unmount
     useEffect(() => {
         const handleVisibilityChange = () => {
             if (document.visibilityState === 'hidden') {
-                flushPendingChanges()
+                flushPendingChanges({ syncImmediately: true })
             }
         }
 
         const handlePageHide = () => {
-            flushPendingChanges()
+            flushPendingChanges({ syncImmediately: true })
         }
 
         document.addEventListener('visibilitychange', handleVisibilityChange)
@@ -476,10 +987,9 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             )
             window.removeEventListener('pagehide', handlePageHide)
             window.removeEventListener('beforeunload', handlePageHide)
-            flushPendingChanges()
-            cancelScheduledWorkspaceSync(id)
+            flushPendingChanges({ syncImmediately: true })
         }
-    }, [flushPendingChanges, id])
+    }, [flushPendingChanges])
 
     // Calculate dashboard values
     const chartData = monthlyData.slice(-Number(period))
@@ -490,6 +1000,20 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
     )
 
     const totalOrders = chartData.reduce((sum, item) => sum + item.orders, 0)
+
+    const parsedGrowthInput = parseOptionalFiniteNumber(growthInput)
+    const parsedMarginInput = parseOptionalFiniteNumber(marginInput)
+    const liveDerivedCalculations = computeDerivedCalculations(
+        totalRevenue,
+        parsedGrowthInput,
+        parsedMarginInput
+    )
+    const projectedRevenueValue =
+        liveDerivedCalculations?.projectedRevenue ??
+        session?.calculations?.projectedRevenue
+    const estimatedMarginValue =
+        liveDerivedCalculations?.estimatedMargin ??
+        session?.calculations?.estimatedMargin
 
     const cards = [
         {
@@ -522,13 +1046,273 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
     const handlePeriodChange = (value: string) => {
         if (!isWorkspaceEditable) return
         flushPendingChanges()
+        const normalizedNextPeriod = normalizePeriod(value)
+        const currentSession = useWorkspaceStateStore.getState().sessions[id]
+        const changes: Partial<WorkspaceSession> = {
+            period: normalizedNextPeriod,
+        }
+        const existingCalc = normalizeCalculations(currentSession?.calculations)
+        if (
+            existingCalc &&
+            (existingCalc.growthAdjustmentPct !== undefined ||
+                existingCalc.targetMarginPct !== undefined)
+        ) {
+            const nextBaseRevenue = monthlyData
+                .slice(-Number(normalizedNextPeriod))
+                .reduce((sum, item) => sum + item.revenue, 0)
+            const derived = computeDerivedCalculations(
+                nextBaseRevenue,
+                existingCalc.growthAdjustmentPct,
+                existingCalc.targetMarginPct
+            )
+            const updatedCalc: CalculationState = {
+                ...existingCalc,
+                ...(derived ?? {}),
+            }
+            changes.calculations = updatedCalc
+            lastSyncedOperationalKeyRef.current = JSON.stringify({
+                calculations: updatedCalc,
+                pendingAction: currentSession?.pendingAction ?? null,
+            })
+        }
+        updateSession(id, changes)
+        if (isAuthenticated) {
+            scheduleWorkspaceSync(id)
+        }
+        setActionNotice(null)
+    }
+
+    const handleWorkflowStageChange = (value: string) => {
+        if (!isWorkspaceEditable) return
+        const normalizedStage = normalizeWorkflowStage(value)
+        if (!normalizedStage) return
+        flushPendingChanges()
         updateSession(id, {
-            period: normalizePeriod(value),
+            workflowStage: normalizedStage,
         })
         if (isAuthenticated) {
             scheduleWorkspaceSync(id)
         }
         setActionNotice(null)
+    }
+
+    const handleChartMetricChange = (metric: 'revenue' | 'orders') => {
+        if (!isWorkspaceEditable) return
+        flushPendingChanges()
+        const currentComponents =
+            normalizeSelectedComponents(
+                useWorkspaceStateStore.getState().sessions[id]
+                    ?.selectedComponents
+            ) ?? {}
+        const nextComponents: SelectedComponentsState = {
+            ...currentComponents,
+            chartMetric: metric,
+            activeSection: 'analytics-chart',
+        }
+        updateSession(id, {
+            selectedComponents: nextComponents,
+        })
+        if (isAuthenticated) {
+            scheduleWorkspaceSync(id)
+        }
+        setActionNotice(null)
+    }
+
+    const handleSelectRegion = (region: string | null) => {
+        if (!isWorkspaceEditable) return
+        flushPendingChanges()
+        const currentComponents =
+            normalizeSelectedComponents(
+                useWorkspaceStateStore.getState().sessions[id]
+                    ?.selectedComponents
+            ) ?? {}
+        const nextRegion =
+            region !== null && currentComponents.selectedRegion === region
+                ? null
+                : region
+        const nextComponents: SelectedComponentsState = {
+            ...currentComponents,
+            selectedRegion: nextRegion,
+            activeSection: 'regional-sales',
+        }
+        updateSession(id, {
+            selectedComponents: nextComponents,
+        })
+        if (isAuthenticated) {
+            scheduleWorkspaceSync(id)
+        }
+        setActionNotice(null)
+    }
+
+    const handleCalculationInputChange = (
+        field: 'growth' | 'margin',
+        nextRaw: string
+    ) => {
+        if (!isWorkspaceEditable) return
+        const nextGrowthRaw = field === 'growth' ? nextRaw : growthInput
+        const nextMarginRaw = field === 'margin' ? nextRaw : marginInput
+        if (field === 'growth') {
+            setGrowthInput(nextRaw)
+        } else {
+            setMarginInput(nextRaw)
+        }
+
+        const parsedGrowth = parseOptionalFiniteNumber(nextGrowthRaw)
+        const parsedMargin = parseOptionalFiniteNumber(nextMarginRaw)
+        pendingCalcRef.current = {
+            growthAdjustmentPct: parsedGrowth,
+            targetMarginPct: parsedMargin,
+        }
+        setEditorPending(id, true)
+        setHasPendingChanges(true)
+        setActionNotice(null)
+
+        if (calcTimerRef.current !== null) {
+            clearTimeout(calcTimerRef.current)
+        }
+
+        calcTimerRef.current = setTimeout(() => {
+            calcTimerRef.current = null
+            const pending = pendingCalcRef.current
+            if (pending !== null) {
+                pendingCalcRef.current = null
+                const currentSession =
+                    useWorkspaceStateStore.getState().sessions[id]
+                const baseRevenue = monthlyData
+                    .slice(-Number(normalizePeriod(currentSession?.period)))
+                    .reduce((sum, item) => sum + item.revenue, 0)
+                const derived = computeDerivedCalculations(
+                    baseRevenue,
+                    pending.growthAdjustmentPct,
+                    pending.targetMarginPct
+                )
+                const nextCalc: CalculationState = derived
+                    ? {
+                        ...derived,
+                        ...(pending.growthAdjustmentPct !== undefined
+                            ? {
+                                growthAdjustmentPct:
+                                    pending.growthAdjustmentPct,
+                            }
+                            : {}),
+                        ...(pending.targetMarginPct !== undefined
+                            ? {
+                                targetMarginPct: pending.targetMarginPct,
+                            }
+                            : {}),
+                    }
+                    : {}
+                lastSyncedOperationalKeyRef.current = JSON.stringify({
+                    calculations: derived ? nextCalc : null,
+                    pendingAction: currentSession?.pendingAction ?? null,
+                })
+                setEditorPending(id, false)
+                updateSession(id, { calculations: nextCalc })
+                if (isAuthenticated) {
+                    scheduleWorkspaceSync(id)
+                }
+            } else {
+                setEditorPending(id, false)
+            }
+            setHasPendingChanges(false)
+        }, CALC_DEBOUNCE_MS)
+    }
+
+    const handleNotesSelectionCapture = () => {
+        if (!isWorkspaceEditable) return
+        const textarea = notesTextareaRef.current
+        if (!textarea) return
+        const start = textarea.selectionStart ?? 0
+        const end = textarea.selectionEnd ?? start
+        const currentSession = useWorkspaceStateStore.getState().sessions[id]
+        const existingUiPos = currentSession?.uiPosition
+        if (
+            existingUiPos?.notesSelectionStart === start &&
+            existingUiPos?.notesSelectionEnd === end
+        ) {
+            return
+        }
+        pendingUiPositionRef.current = {
+            scrollY: normalizeScrollY(
+                pendingScrollRef.current ?? currentSession?.scrollY
+            ),
+            notesSelectionStart: start,
+            notesSelectionEnd: end,
+        }
+        if (cursorTimerRef.current !== null) {
+            clearTimeout(cursorTimerRef.current)
+        }
+        cursorTimerRef.current = setTimeout(() => {
+            cursorTimerRef.current = null
+            const nextPos = pendingUiPositionRef.current
+            if (nextPos !== null) {
+                pendingUiPositionRef.current = null
+                const latestSession =
+                    useWorkspaceStateStore.getState().sessions[id]
+                updateSession(id, {
+                    uiPosition: {
+                        ...nextPos,
+                        scrollY: normalizeScrollY(
+                            pendingScrollRef.current ??
+                            latestSession?.scrollY ??
+                            nextPos.scrollY
+                        ),
+                    },
+                })
+                if (isAuthenticated) {
+                    scheduleWorkspaceSync(id)
+                }
+            }
+        }, CURSOR_DEBOUNCE_MS)
+    }
+
+    const handleSavePendingAction = () => {
+        if (!isWorkspaceEditable) return
+        const label = pendingActionInput.trim()
+        if (!label) return
+        flushPendingChanges()
+        const currentSession = useWorkspaceStateStore.getState().sessions[id]
+        const nextPendingAction = {
+            type: 'workspace_edit',
+            targetId: id,
+            label,
+            updatedAt: new Date().toISOString(),
+        }
+        lastSyncedOperationalKeyRef.current = JSON.stringify({
+            calculations: currentSession?.calculations ?? null,
+            pendingAction: nextPendingAction,
+        })
+        updateSession(id, {
+            pendingAction: nextPendingAction,
+        })
+        if (isAuthenticated) {
+            scheduleWorkspaceSync(id)
+        }
+        setActionNotice({
+            type: 'snapshot',
+            message: 'Pending workflow action saved.',
+        })
+    }
+
+    const handleClearPendingAction = () => {
+        if (!isWorkspaceEditable) return
+        flushPendingChanges()
+        const currentSession = useWorkspaceStateStore.getState().sessions[id]
+        setPendingActionInput('')
+        lastSyncedOperationalKeyRef.current = JSON.stringify({
+            calculations: currentSession?.calculations ?? null,
+            pendingAction: null,
+        })
+        updateSession(id, {
+            pendingAction: null,
+        })
+        if (isAuthenticated) {
+            scheduleWorkspaceSync(id)
+        }
+        setActionNotice({
+            type: 'snapshot',
+            message: 'Pending workflow action cleared.',
+        })
     }
 
     // Update analyst notes locally and debounce IndexedDB persistence
@@ -655,10 +1439,28 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         if (!result.ok || !result.snapshot) return
         pendingNotesRef.current = null
         pendingScrollRef.current = null
+        pendingCalcRef.current = null
+        pendingUiPositionRef.current = null
         clearTimers()
         setEditorPending(id, false)
         setHasPendingChanges(false)
         setLocalNotes(result.snapshot.notes)
+        const restoredSession = useWorkspaceStateStore.getState().sessions[id]
+        if (restoredSession) {
+            syncOperationalInputsFromSession(restoredSession)
+            restoreNotesSelectionIfActive(
+                restoredSession.uiPosition ?? result.snapshot.uiPosition
+            )
+        } else {
+            syncOperationalInputsFromSession({
+                period: result.snapshot.period,
+                notes: result.snapshot.notes,
+                scrollY: result.snapshot.scrollY,
+                lastSaved: null,
+                calculations: result.snapshot.calculations,
+                pendingAction: result.snapshot.pendingAction,
+            })
+        }
         restoreViewportScroll(result.snapshot.scrollY)
         setActionNotice({
             type: 'restored',
@@ -690,12 +1492,12 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         let localApplied = false
         const result = isAuthenticated
             ? await restoreSnapshotRemote(id, snapshotId, {
-                  syncPreRestoreBackup: canEdit,
-                  onLocalRestored: (localResult) => {
-                      localApplied = true
-                      applyLocalRestoreState(localResult)
-                  },
-              })
+                syncPreRestoreBackup: canEdit,
+                onLocalRestored: (localResult) => {
+                    localApplied = true
+                    applyLocalRestoreState(localResult)
+                },
+            })
             : restoreSnapshot(snapshotId)
 
         if (!isAuthenticated && result.ok && result.snapshot) {
@@ -797,6 +1599,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                 clientSlug: editClientSlug.trim() || undefined,
                 description: editDescription.trim(),
             })
+            clearEditWorkspaceDraft(id)
             setShowEditModal(false)
             setActionNotice({
                 type: 'snapshot',
@@ -822,6 +1625,8 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         setIsDeletingWorkspace(true)
         pendingNotesRef.current = null
         pendingScrollRef.current = null
+        pendingCalcRef.current = null
+        pendingUiPositionRef.current = null
         clearTimers()
         cancelScheduledWorkspaceSync(id)
         setHasPendingChanges(false)
@@ -849,6 +1654,12 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         const latestQueue = useSyncQueueStore
             .getState()
             .items.filter((item) => item.workspaceId === id)
+        const latestSyncError = useSyncQueueStore.getState().lastSyncError
+        const latestDirty = Boolean(
+            useWorkspaceStateStore.getState().sessions[id]?.dirty
+        )
+        const currentlyOnline =
+            typeof navigator === 'undefined' || navigator.onLine !== false
 
         if (latestConflicts.length > 0) {
             setActionNotice({
@@ -856,10 +1667,23 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                 message:
                     'Sync detected a version conflict. Choose how to resolve it below.',
             })
-        } else if (latestQueue.length === 0) {
+        } else if (latestQueue.length === 0 && !latestDirty) {
             setActionNotice({
                 type: 'snapshot',
                 message: 'Workspace changes synced to server.',
+            })
+        } else if (!currentlyOnline) {
+            setActionNotice({
+                type: 'warning',
+                message:
+                    'Offline — changes remain queued in IndexedDB for automatic retry.',
+            })
+        } else {
+            setActionNotice({
+                type: 'error',
+                message: latestSyncError
+                    ? `Sync failed: ${latestSyncError}. Changes remain saved in IndexedDB.`
+                    : 'Changes remain queued in IndexedDB pending server sync.',
             })
         }
 
@@ -875,51 +1699,82 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
         if (!canEdit) return
         pendingNotesRef.current = null
         pendingScrollRef.current = null
+        pendingCalcRef.current = null
+        pendingUiPositionRef.current = null
         clearTimers()
         setEditorPending(id, false)
         setHasPendingChanges(false)
         setResolvingConflictId(conflict.id)
         try {
-            const defaultMergeNotes = [
-                typeof conflict.serverSnapshotJson?.notes === 'string'
-                    ? conflict.serverSnapshotJson.notes
-                    : '',
-                typeof conflict.clientSnapshotJson?.notes === 'string'
-                    ? conflict.clientSnapshotJson.notes
-                    : '',
-            ]
-                .filter(Boolean)
-                .join('\n---\n')
+            const storedDraft = persistedMergeDrafts[conflict.id]
+            const activeDraft =
+                storedDraft && storedDraft.workspaceId === id
+                    ? storedDraft
+                    : buildDefaultMergeDraft(id, conflict)
 
-            const mergedNotes = mergeDrafts[conflict.id] ?? defaultMergeNotes
+            const mergePeriod = normalizePeriod(
+                conflict.clientSnapshotJson?.period ??
+                conflict.serverSnapshotJson?.period ??
+                period
+            )
+            const mergePendingAction = normalizePendingAction(
+                conflict.clientSnapshotJson?.pendingAction ??
+                conflict.serverSnapshotJson?.pendingAction
+            )
+            const mergeScrollY = normalizeScrollY(
+                activeDraft.uiPosition?.scrollY ??
+                conflict.clientSnapshotJson?.scrollY ??
+                session?.scrollY
+            )
+            const mergedSnapshotPayload = buildSnapshotPayload({
+                period: mergePeriod,
+                notes: activeDraft.notes,
+                scrollY: mergeScrollY,
+                workflowStage: activeDraft.workflowStage,
+                selectedComponents: activeDraft.selectedComponents,
+                calculations: activeDraft.calculations,
+                uiPosition: activeDraft.uiPosition,
+                pendingAction: mergePendingAction,
+            })
+
+            const schemaVersionForResolution =
+                strategy === 'MERGE'
+                    ? resolvePayloadSchemaVersion(
+                        mergedSnapshotPayload,
+                        workspace.schemaVersion ?? 1
+                    )
+                    : strategy === 'KEEP_SERVER'
+                        ? resolvePayloadSchemaVersion(
+                            conflict.serverSnapshotJson,
+                            workspace.schemaVersion ?? 1
+                        )
+                        : resolvePayloadSchemaVersion(
+                            conflict.clientSnapshotJson,
+                            workspace.schemaVersion ?? 1
+                        )
 
             await resolveWorkspaceConflict(id, conflict, {
                 strategy,
                 mergedSnapshotJson:
-                    strategy === 'MERGE'
-                        ? {
-                              period: normalizePeriod(
-                                  conflict.clientSnapshotJson?.period ?? period
-                              ),
-                              notes: mergedNotes,
-                              scrollY: normalizeScrollY(
-                                  conflict.clientSnapshotJson?.scrollY ??
-                                      session?.scrollY
-                              ),
-                          }
-                        : undefined,
-                schemaVersion: workspace.schemaVersion ?? 1,
+                    strategy === 'MERGE' ? mergedSnapshotPayload : undefined,
+                schemaVersion: schemaVersionForResolution,
             })
+
+            clearMergeDraft(conflict.id)
 
             const updatedSession =
                 useWorkspaceStateStore.getState().sessions[id]
             if (updatedSession) {
                 pendingNotesRef.current = null
                 pendingScrollRef.current = null
+                pendingCalcRef.current = null
+                pendingUiPositionRef.current = null
                 clearTimers()
                 setEditorPending(id, false)
                 setHasPendingChanges(false)
                 setLocalNotes(updatedSession.notes)
+                syncOperationalInputsFromSession(updatedSession)
+                restoreNotesSelectionIfActive(updatedSession.uiPosition)
                 restoreViewportScroll(updatedSession.scrollY)
             }
 
@@ -933,21 +1788,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
             }
         } catch (err) {
             if (err instanceof ConflictAlreadyResolvedError) {
-                const updatedSession =
-                    useWorkspaceStateStore.getState().sessions[id]
-                if (updatedSession) {
-                    pendingNotesRef.current = null
-                    pendingScrollRef.current = null
-                    clearTimers()
-                    setEditorPending(id, false)
-                    setHasPendingChanges(false)
-                    setLocalNotes(updatedSession.notes)
-                    restoreViewportScroll(updatedSession.scrollY)
-                }
-                setActionNotice({
-                    type: 'warning',
-                    message: err.message,
-                })
+                applyReconciledSessionToEditor(err.message)
                 return
             }
             setActionNotice({
@@ -1028,7 +1869,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                 <button
                     type="button"
                     onClick={() => {
-                        flushPendingChanges()
+                        flushPendingChanges({ syncImmediately: true })
                         navigate('/')
                     }}
                     className="mb-6 flex items-center gap-2 text-sm font-medium text-indigo-700 hover:text-indigo-800"
@@ -1070,28 +1911,45 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                 {(persistenceError ||
                     actionNotice?.type === 'error' ||
                     actionNotice?.type === 'warning') && (
-                    <div
-                        role="alert"
-                        className={`mb-6 flex items-center gap-2 rounded-lg border px-4 py-3 text-sm ${
-                            actionNotice?.type === 'warning'
+                        <div
+                            role="alert"
+                            className={`mb-6 flex items-center gap-2 rounded-lg border px-4 py-3 text-sm ${actionNotice?.type === 'warning'
                                 ? 'border-amber-200 bg-amber-50 text-amber-800'
                                 : 'border-red-200 bg-red-50 text-red-700'
-                        }`}
-                    >
-                        <AlertTriangle size={16} />
-                        <span>
-                            {actionNotice?.type === 'error' ||
-                            actionNotice?.type === 'warning'
-                                ? actionNotice.message
-                                : `Local persistence error: ${persistenceError}`}
-                        </span>
-                    </div>
-                )}
+                                }`}
+                        >
+                            <AlertTriangle size={16} />
+                            <span>
+                                {actionNotice?.type === 'error' ||
+                                    actionNotice?.type === 'warning'
+                                    ? actionNotice.message
+                                    : `Local persistence error: ${persistenceError}`}
+                            </span>
+                        </div>
+                    )}
 
                 {snapshotSyncError && actionNotice?.type !== 'warning' && (
-                    <div className="mb-6 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-                        <AlertTriangle size={16} />
-                        <span>Snapshot sync warning: {snapshotSyncError}</span>
+                    <div
+                        role="alert"
+                        className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+                    >
+                        <div className="flex items-center gap-2">
+                            <AlertTriangle size={16} aria-hidden="true" />
+                            <span>
+                                Snapshot sync warning: {snapshotSyncError}.
+                                Local changes remain preserved.
+                            </span>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={isLoadingSnapshots}
+                            onClick={() => void refreshRemoteHistory()}
+                            className="rounded-md border border-amber-300 bg-white px-3 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                        >
+                            {isLoadingSnapshots
+                                ? 'Retrying...'
+                                : 'Retry Cloud Recovery'}
+                        </button>
                     </div>
                 )}
 
@@ -1104,19 +1962,88 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                         {openConflicts.map((conflict) => {
                             const serverNotes =
                                 typeof conflict.serverSnapshotJson?.notes ===
-                                'string'
+                                    'string'
                                     ? conflict.serverSnapshotJson.notes
                                     : ''
                             const clientNotes =
                                 typeof conflict.clientSnapshotJson?.notes ===
-                                'string'
+                                    'string'
                                     ? conflict.clientSnapshotJson.notes
                                     : ''
-                            const defaultMerged = [serverNotes, clientNotes]
-                                .filter(Boolean)
-                                .join('\n---\n')
-                            const mergeValue =
-                                mergeDrafts[conflict.id] ?? defaultMerged
+                            const storedDraft = persistedMergeDrafts[conflict.id]
+                            const activeDraft =
+                                storedDraft && storedDraft.workspaceId === id
+                                    ? storedDraft
+                                    : buildDefaultMergeDraft(id, conflict)
+                            const serverOpParts = getOperationalSummaryParts(
+                                conflict.serverSnapshotJson
+                            )
+                            const clientOpParts = getOperationalSummaryParts(
+                                conflict.clientSnapshotJson
+                            )
+                            const mergePeriod = normalizePeriod(
+                                conflict.clientSnapshotJson?.period ??
+                                conflict.serverSnapshotJson?.period ??
+                                period
+                            )
+                            const mergeBaseRevenue = monthlyData
+                                .slice(-Number(mergePeriod))
+                                .reduce((sum, item) => sum + item.revenue, 0)
+
+                            const updateDraft = (
+                                patch: Partial<
+                                    Omit<
+                                        ConflictMergeDraft,
+                                        'workspaceId' | 'updatedAt'
+                                    >
+                                >
+                            ) => {
+                                const nextDraft: Omit<
+                                    ConflictMergeDraft,
+                                    'updatedAt'
+                                > = {
+                                    workspaceId: id,
+                                    notes:
+                                        patch.notes !== undefined
+                                            ? patch.notes
+                                            : activeDraft.notes,
+                                }
+                                const nextStage =
+                                    'workflowStage' in patch
+                                        ? patch.workflowStage
+                                        : activeDraft.workflowStage
+                                if (nextStage) {
+                                    nextDraft.workflowStage = nextStage
+                                }
+                                const nextComponents =
+                                    'selectedComponents' in patch
+                                        ? normalizeSelectedComponents(
+                                            patch.selectedComponents
+                                        )
+                                        : activeDraft.selectedComponents
+                                if (nextComponents) {
+                                    nextDraft.selectedComponents =
+                                        nextComponents
+                                }
+                                const nextCalc =
+                                    'calculations' in patch
+                                        ? normalizeCalculations(
+                                            patch.calculations
+                                        )
+                                        : activeDraft.calculations
+                                if (nextCalc) {
+                                    nextDraft.calculations = nextCalc
+                                }
+                                const nextUiPos =
+                                    'uiPosition' in patch
+                                        ? normalizeUiPosition(patch.uiPosition)
+                                        : activeDraft.uiPosition
+                                if (nextUiPos) {
+                                    nextDraft.uiPosition = nextUiPos
+                                }
+                                setMergeDraft(conflict.id, nextDraft)
+                            }
+
                             const isResolving =
                                 resolvingConflictId === conflict.id
 
@@ -1160,6 +2087,11 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                                 )}
                                                 px
                                             </p>
+                                            {serverOpParts.length > 0 && (
+                                                <p className="mt-1 text-xs font-medium text-slate-600">
+                                                    {serverOpParts.join(' · ')}
+                                                </p>
+                                            )}
                                             <p className="mt-2 whitespace-pre-wrap text-xs text-slate-800">
                                                 {serverNotes || '(Empty notes)'}
                                             </p>
@@ -1182,6 +2114,11 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                                 )}
                                                 px
                                             </p>
+                                            {clientOpParts.length > 0 && (
+                                                <p className="mt-1 text-xs font-medium text-indigo-700">
+                                                    {clientOpParts.join(' · ')}
+                                                </p>
+                                            )}
                                             <p className="mt-2 whitespace-pre-wrap text-xs text-slate-800">
                                                 {clientNotes || '(Empty notes)'}
                                             </p>
@@ -1200,16 +2137,282 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                             <textarea
                                                 id={`conflict-merge-${conflict.id}`}
                                                 rows={3}
-                                                value={mergeValue}
+                                                value={activeDraft.notes}
                                                 onChange={(e) =>
-                                                    setMergeDrafts((prev) => ({
-                                                        ...prev,
-                                                        [conflict.id]:
-                                                            e.target.value,
-                                                    }))
+                                                    updateDraft({
+                                                        notes: e.target.value,
+                                                    })
                                                 }
                                                 className="w-full rounded-lg border border-slate-300 p-2.5 text-xs outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                                             />
+
+                                            <div className="mt-3 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-2 lg:grid-cols-5">
+                                                <div>
+                                                    <label
+                                                        htmlFor={`conflict-merge-stage-${conflict.id}`}
+                                                        className="mb-1 block text-xs font-medium text-slate-700"
+                                                    >
+                                                        Merged workflow stage
+                                                    </label>
+                                                    <select
+                                                        id={`conflict-merge-stage-${conflict.id}`}
+                                                        value={
+                                                            activeDraft.workflowStage ??
+                                                            ''
+                                                        }
+                                                        onChange={(e) =>
+                                                            updateDraft({
+                                                                workflowStage:
+                                                                    normalizeWorkflowStage(
+                                                                        e.target
+                                                                            .value
+                                                                    ),
+                                                            })
+                                                        }
+                                                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                                                    >
+                                                        <option value="">
+                                                            Unset
+                                                        </option>
+                                                        {VALID_WORKFLOW_STAGES.map(
+                                                            (stage) => (
+                                                                <option
+                                                                    key={stage}
+                                                                    value={
+                                                                        stage
+                                                                    }
+                                                                >
+                                                                    {
+                                                                        WORKFLOW_STAGE_LABELS[
+                                                                        stage
+                                                                        ]
+                                                                    }
+                                                                </option>
+                                                            )
+                                                        )}
+                                                    </select>
+                                                </div>
+
+                                                <div>
+                                                    <label
+                                                        htmlFor={`conflict-merge-metric-${conflict.id}`}
+                                                        className="mb-1 block text-xs font-medium text-slate-700"
+                                                    >
+                                                        Merged chart metric
+                                                    </label>
+                                                    <select
+                                                        id={`conflict-merge-metric-${conflict.id}`}
+                                                        value={
+                                                            activeDraft
+                                                                .selectedComponents
+                                                                ?.chartMetric ??
+                                                            ''
+                                                        }
+                                                        onChange={(e) => {
+                                                            const nextMetric =
+                                                                e.target
+                                                                    .value ===
+                                                                    'revenue' ||
+                                                                    e.target
+                                                                        .value ===
+                                                                    'orders'
+                                                                    ? e.target
+                                                                        .value
+                                                                    : undefined
+                                                            updateDraft({
+                                                                selectedComponents:
+                                                                {
+                                                                    ...(activeDraft.selectedComponents ??
+                                                                        {}),
+                                                                    chartMetric:
+                                                                        nextMetric,
+                                                                },
+                                                            })
+                                                        }}
+                                                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                                                    >
+                                                        <option value="">
+                                                            Unset
+                                                        </option>
+                                                        <option value="revenue">
+                                                            Revenue
+                                                        </option>
+                                                        <option value="orders">
+                                                            Orders
+                                                        </option>
+                                                    </select>
+                                                </div>
+
+                                                <div>
+                                                    <label
+                                                        htmlFor={`conflict-merge-region-${conflict.id}`}
+                                                        className="mb-1 block text-xs font-medium text-slate-700"
+                                                    >
+                                                        Merged selected region
+                                                    </label>
+                                                    <select
+                                                        id={`conflict-merge-region-${conflict.id}`}
+                                                        value={
+                                                            activeDraft
+                                                                .selectedComponents
+                                                                ?.selectedRegion ??
+                                                            ''
+                                                        }
+                                                        onChange={(e) => {
+                                                            const nextRegion =
+                                                                e.target.value ||
+                                                                undefined
+                                                            updateDraft({
+                                                                selectedComponents:
+                                                                {
+                                                                    ...(activeDraft.selectedComponents ??
+                                                                        {}),
+                                                                    selectedRegion:
+                                                                        nextRegion ??
+                                                                        null,
+                                                                },
+                                                            })
+                                                        }}
+                                                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                                                    >
+                                                        <option value="">
+                                                            None
+                                                        </option>
+                                                        {sales.map((item) => (
+                                                            <option
+                                                                key={
+                                                                    item.region
+                                                                }
+                                                                value={
+                                                                    item.region
+                                                                }
+                                                            >
+                                                                {item.region}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+                                                </div>
+
+                                                <div>
+                                                    <label
+                                                        htmlFor={`conflict-merge-growth-${conflict.id}`}
+                                                        className="mb-1 block text-xs font-medium text-slate-700"
+                                                    >
+                                                        Merged growth (%)
+                                                    </label>
+                                                    <input
+                                                        id={`conflict-merge-growth-${conflict.id}`}
+                                                        type="number"
+                                                        step="0.1"
+                                                        value={
+                                                            activeDraft
+                                                                .calculations
+                                                                ?.growthAdjustmentPct ??
+                                                            ''
+                                                        }
+                                                        onChange={(e) => {
+                                                            const nextGrowth =
+                                                                parseOptionalFiniteNumber(
+                                                                    e.target
+                                                                        .value
+                                                                )
+                                                            const currentMargin =
+                                                                activeDraft
+                                                                    .calculations
+                                                                    ?.targetMarginPct
+                                                            const derived =
+                                                                computeDerivedCalculations(
+                                                                    mergeBaseRevenue,
+                                                                    nextGrowth,
+                                                                    currentMargin
+                                                                )
+                                                            updateDraft({
+                                                                calculations:
+                                                                    derived
+                                                                        ? {
+                                                                            ...derived,
+                                                                            ...(nextGrowth !==
+                                                                                undefined
+                                                                                ? {
+                                                                                    growthAdjustmentPct:
+                                                                                        nextGrowth,
+                                                                                }
+                                                                                : {}),
+                                                                            ...(currentMargin !==
+                                                                                undefined
+                                                                                ? {
+                                                                                    targetMarginPct:
+                                                                                        currentMargin,
+                                                                                }
+                                                                                : {}),
+                                                                        }
+                                                                        : undefined,
+                                                            })
+                                                        }}
+                                                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                                                    />
+                                                </div>
+
+                                                <div>
+                                                    <label
+                                                        htmlFor={`conflict-merge-margin-${conflict.id}`}
+                                                        className="mb-1 block text-xs font-medium text-slate-700"
+                                                    >
+                                                        Merged margin (%)
+                                                    </label>
+                                                    <input
+                                                        id={`conflict-merge-margin-${conflict.id}`}
+                                                        type="number"
+                                                        step="0.1"
+                                                        value={
+                                                            activeDraft
+                                                                .calculations
+                                                                ?.targetMarginPct ??
+                                                            ''
+                                                        }
+                                                        onChange={(e) => {
+                                                            const nextMargin =
+                                                                parseOptionalFiniteNumber(
+                                                                    e.target
+                                                                        .value
+                                                                )
+                                                            const currentGrowth =
+                                                                activeDraft
+                                                                    .calculations
+                                                                    ?.growthAdjustmentPct
+                                                            const derived =
+                                                                computeDerivedCalculations(
+                                                                    mergeBaseRevenue,
+                                                                    currentGrowth,
+                                                                    nextMargin
+                                                                )
+                                                            updateDraft({
+                                                                calculations:
+                                                                    derived
+                                                                        ? {
+                                                                            ...derived,
+                                                                            ...(currentGrowth !==
+                                                                                undefined
+                                                                                ? {
+                                                                                    growthAdjustmentPct:
+                                                                                        currentGrowth,
+                                                                                }
+                                                                                : {}),
+                                                                            ...(nextMargin !==
+                                                                                undefined
+                                                                                ? {
+                                                                                    targetMarginPct:
+                                                                                        nextMargin,
+                                                                                }
+                                                                                : {}),
+                                                                        }
+                                                                        : undefined,
+                                                            })
+                                                        }}
+                                                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500"
+                                                    />
+                                                </div>
+                                            </div>
 
                                             <div className="mt-3 flex flex-wrap justify-end gap-2">
                                                 <button
@@ -1287,10 +2490,10 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                             )}
                             {typeof workspace.currentServerVersion ===
                                 'number' && (
-                                <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                                    Server v{workspace.currentServerVersion}
-                                </span>
-                            )}
+                                    <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                                        Server v{workspace.currentServerVersion}
+                                    </span>
+                                )}
                         </div>
 
                         <p className="mt-1 text-sm text-slate-600">
@@ -1330,22 +2533,39 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                             )}
 
                         {isAuthenticated && canEdit && (
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setEditName(workspace.name)
-                                    setEditClientSlug(
-                                        workspace.clientSlug ?? ''
-                                    )
-                                    setEditDescription(workspace.description)
-                                    setEditError(null)
-                                    setShowEditModal(true)
-                                }}
-                                className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                            >
-                                <Pencil size={14} />
-                                Edit
-                            </button>
+                            <div className="flex items-center gap-1.5">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const latestDraft =
+                                            useNavigationStore.getState()
+                                                .editWorkspaceDrafts[id]
+                                        setEditName(
+                                            latestDraft?.name ?? workspace.name
+                                        )
+                                        setEditClientSlug(
+                                            latestDraft?.clientSlug ??
+                                            workspace.clientSlug ??
+                                            ''
+                                        )
+                                        setEditDescription(
+                                            latestDraft?.description ??
+                                            workspace.description
+                                        )
+                                        setEditError(null)
+                                        setShowEditModal(true)
+                                    }}
+                                    className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                >
+                                    <Pencil size={14} />
+                                    Edit
+                                </button>
+                                {persistedEditDraft && (
+                                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                        Draft
+                                    </span>
+                                )}
+                            </div>
                         )}
 
                         {isAuthenticated && canManage && (
@@ -1361,6 +2581,22 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                 Delete
                             </button>
                         )}
+
+                        <select
+                            aria-label="Workflow stage"
+                            value={workflowStage}
+                            disabled={!isWorkspaceEditable}
+                            onChange={(e) =>
+                                handleWorkflowStageChange(e.target.value)
+                            }
+                            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:cursor-not-allowed disabled:bg-slate-100"
+                        >
+                            {VALID_WORKFLOW_STAGES.map((stage) => (
+                                <option key={stage} value={stage}>
+                                    Stage: {WORKFLOW_STAGE_LABELS[stage]}
+                                </option>
+                            ))}
+                        </select>
 
                         <select
                             aria-label="Analytics period"
@@ -1421,20 +2657,185 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     })}
                 </section>
 
-                {/* Revenue Chart */}
+                {/* Pending Workflow Action Banner */}
+                {session?.pendingAction && (
+                    <section
+                        role="status"
+                        aria-label="Pending workflow action"
+                        className="mb-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-5 py-3.5 text-sm text-amber-950"
+                    >
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                                Pending Follow-up
+                            </span>
+                            <span className="text-xs font-medium text-amber-800">
+                                ({session.pendingAction.type})
+                            </span>
+                            <span className="font-medium">
+                                {session.pendingAction.label ||
+                                    'Unfinished workflow action'}
+                            </span>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={!isWorkspaceEditable}
+                            onClick={handleClearPendingAction}
+                            className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            Clear Pending Action
+                        </button>
+                    </section>
+                )}
+
+                {/* Scenario Calculations */}
+                <section
+                    aria-label="Scenario Calculations"
+                    className="mb-8 rounded-xl border bg-white p-5 shadow-sm sm:p-6"
+                >
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h2 className="text-lg font-semibold text-slate-900">
+                                Scenario Calculations
+                            </h2>
+                            <p className="text-xs text-slate-600">
+                                Enter scenario assumptions below; derived values
+                                update automatically without overwriting your
+                                inputs.
+                            </p>
+                        </div>
+                    </div>
+
+                    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                        <div>
+                            <label
+                                htmlFor="calc-growth-adjustment"
+                                className="mb-1 block text-xs font-medium text-slate-700"
+                            >
+                                Growth adjustment (%)
+                            </label>
+                            <input
+                                id="calc-growth-adjustment"
+                                type="number"
+                                step="0.1"
+                                value={growthInput}
+                                disabled={!isWorkspaceEditable}
+                                onChange={(e) =>
+                                    handleCalculationInputChange(
+                                        'growth',
+                                        e.target.value
+                                    )
+                                }
+                                placeholder="e.g. 12.5"
+                                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-100"
+                            />
+                        </div>
+
+                        <div>
+                            <label
+                                htmlFor="calc-target-margin"
+                                className="mb-1 block text-xs font-medium text-slate-700"
+                            >
+                                Target margin (%)
+                            </label>
+                            <input
+                                id="calc-target-margin"
+                                type="number"
+                                step="0.1"
+                                value={marginInput}
+                                disabled={!isWorkspaceEditable}
+                                onChange={(e) =>
+                                    handleCalculationInputChange(
+                                        'margin',
+                                        e.target.value
+                                    )
+                                }
+                                placeholder="e.g. 24"
+                                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-100"
+                            />
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                            <p className="text-xs font-medium text-slate-500">
+                                Projected Revenue (Derived)
+                            </p>
+                            <output
+                                aria-label="Projected Revenue"
+                                className="mt-1 block text-lg font-semibold text-slate-900"
+                            >
+                                {projectedRevenueValue !== undefined
+                                    ? `$${projectedRevenueValue.toLocaleString()}`
+                                    : '—'}
+                            </output>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                            <p className="text-xs font-medium text-slate-500">
+                                Estimated Margin (Derived)
+                            </p>
+                            <output
+                                aria-label="Estimated Margin"
+                                className="mt-1 block text-lg font-semibold text-slate-900"
+                            >
+                                {estimatedMarginValue !== undefined
+                                    ? `$${estimatedMarginValue.toLocaleString()}`
+                                    : '—'}
+                            </output>
+                        </div>
+                    </div>
+                </section>
+
+                {/* Revenue / Orders Chart */}
                 <section className="mb-8 rounded-xl border bg-white p-5 shadow-sm sm:p-6">
                     <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
                         <div>
                             <h2 className="mb-1 text-lg font-semibold text-slate-900">
-                                Revenue Analytics
+                                {chartMetric === 'orders'
+                                    ? 'Order Volume Analytics'
+                                    : 'Revenue Analytics'}
                             </h2>
                             <p className="text-sm text-slate-600">
                                 Last {period} months · Sample performance window
                             </p>
                         </div>
-                        <span className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
-                            Sample preview dataset (period synced in state)
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <div
+                                role="group"
+                                aria-label="Chart metric"
+                                className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+                            >
+                                <button
+                                    type="button"
+                                    aria-pressed={chartMetric === 'revenue'}
+                                    disabled={!isWorkspaceEditable}
+                                    onClick={() =>
+                                        handleChartMetricChange('revenue')
+                                    }
+                                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${chartMetric === 'revenue'
+                                        ? 'bg-indigo-600 text-white'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                        } disabled:cursor-not-allowed disabled:opacity-50`}
+                                >
+                                    Revenue
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={chartMetric === 'orders'}
+                                    disabled={!isWorkspaceEditable}
+                                    onClick={() =>
+                                        handleChartMetricChange('orders')
+                                    }
+                                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${chartMetric === 'orders'
+                                        ? 'bg-indigo-600 text-white'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                        } disabled:cursor-not-allowed disabled:opacity-50`}
+                                >
+                                    Orders
+                                </button>
+                            </div>
+                            <span className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
+                                Sample preview dataset (period synced in state)
+                            </span>
+                        </div>
                     </div>
 
                     <div className="h-64 w-full min-w-0 sm:h-80">
@@ -1455,13 +2856,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
 
                                 <Tooltip
                                     formatter={(value) =>
-                                        `$${Number(value).toLocaleString()}`
+                                        chartMetric === 'orders'
+                                            ? `${Number(value).toLocaleString()} orders`
+                                            : `$${Number(value).toLocaleString()}`
                                     }
                                 />
 
                                 <Line
                                     type="monotone"
-                                    dataKey="revenue"
+                                    dataKey={chartMetric}
                                     stroke="#4f46e5"
                                     strokeWidth={3}
                                     dot={{ r: 4 }}
@@ -1474,12 +2877,31 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                 {/* Regional Sales */}
                 <section className="mb-8 rounded-xl border bg-white p-5 shadow-sm sm:p-6">
                     <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-lg font-semibold text-slate-900">
-                            Regional Sales Performance
-                        </h2>
-                        <span className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
-                            Sample dataset
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-lg font-semibold text-slate-900">
+                                Regional Sales Performance
+                            </h2>
+                            {selectedRegion && (
+                                <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+                                    Selected region: {selectedRegion}
+                                </span>
+                            )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                            {selectedRegion && (
+                                <button
+                                    type="button"
+                                    disabled={!isWorkspaceEditable}
+                                    onClick={() => handleSelectRegion(null)}
+                                    className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    Clear selection
+                                </button>
+                            )}
+                            <span className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
+                                Sample dataset
+                            </span>
+                        </div>
                     </div>
 
                     <div className="overflow-x-auto">
@@ -1493,22 +2915,48 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                             </thead>
 
                             <tbody>
-                                {sales.map((item) => (
-                                    <tr
-                                        key={item.region}
-                                        className="border-b last:border-0"
-                                    >
-                                        <td className="py-4 font-medium">
-                                            {item.region}
-                                        </td>
+                                {sales.map((item) => {
+                                    const isSelected =
+                                        selectedRegion === item.region
+                                    return (
+                                        <tr
+                                            key={item.region}
+                                            className={`border-b last:border-0 ${isSelected
+                                                ? 'bg-indigo-50/70'
+                                                : ''
+                                                }`}
+                                        >
+                                            <td className="py-3 font-medium">
+                                                <button
+                                                    type="button"
+                                                    aria-pressed={isSelected}
+                                                    disabled={
+                                                        !isWorkspaceEditable
+                                                    }
+                                                    onClick={() =>
+                                                        handleSelectRegion(
+                                                            item.region
+                                                        )
+                                                    }
+                                                    className={`rounded-md px-2.5 py-1 text-left text-sm font-medium transition ${isSelected
+                                                        ? 'bg-indigo-600 text-white'
+                                                        : 'text-slate-900 hover:bg-slate-100'
+                                                        } disabled:cursor-not-allowed disabled:opacity-60`}
+                                                >
+                                                    {item.region}
+                                                </button>
+                                            </td>
 
-                                        <td className="py-4">{item.revenue}</td>
+                                            <td className="py-4">
+                                                {item.revenue}
+                                            </td>
 
-                                        <td className="py-4 text-green-600">
-                                            {item.growth}
-                                        </td>
-                                    </tr>
-                                ))}
+                                            <td className="py-4 text-green-600">
+                                                {item.growth}
+                                            </td>
+                                        </tr>
+                                    )
+                                })}
                             </tbody>
                         </table>
                     </div>
@@ -1523,35 +2971,83 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     </div>
 
                     <textarea
+                        ref={notesTextareaRef}
                         aria-label="Analyst Notes"
                         value={localNotes}
                         readOnly={!isWorkspaceEditable}
                         onChange={(e) => handleNotesChange(e.target.value)}
+                        onSelect={handleNotesSelectionCapture}
+                        onKeyUp={handleNotesSelectionCapture}
+                        onMouseUp={handleNotesSelectionCapture}
                         placeholder={
                             hasOpenConflict
                                 ? 'Resolve the active sync conflict above before editing notes...'
                                 : canEdit
-                                  ? 'Write your analysis, observations and important findings...'
-                                  : 'Read-only workspace notes'
+                                    ? 'Write your analysis, observations and important findings...'
+                                    : 'Read-only workspace notes'
                         }
                         rows={5}
                         className="w-full resize-y rounded-lg border border-slate-200 p-4 text-sm outline-none focus:border-indigo-500 read-only:bg-slate-50"
                     />
 
+                    <div className="mt-4 flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                        <div className="min-w-[200px] flex-1">
+                            <label
+                                htmlFor="pending-action-note"
+                                className="mb-1 block text-xs font-medium text-slate-700"
+                            >
+                                Pending workflow action
+                            </label>
+                            <input
+                                id="pending-action-note"
+                                type="text"
+                                value={pendingActionInput}
+                                disabled={!isWorkspaceEditable}
+                                onChange={(e) =>
+                                    setPendingActionInput(e.target.value)
+                                }
+                                placeholder="e.g. Review North region margin before sign-off"
+                                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-100"
+                            />
+                        </div>
+                        <button
+                            type="button"
+                            disabled={
+                                !isWorkspaceEditable ||
+                                !pendingActionInput.trim()
+                            }
+                            onClick={handleSavePendingAction}
+                            className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                            {session?.pendingAction
+                                ? 'Update Pending Action'
+                                : 'Flag Pending Action'}
+                        </button>
+                        {session?.pendingAction && (
+                            <button
+                                type="button"
+                                disabled={!isWorkspaceEditable}
+                                onClick={handleClearPendingAction}
+                                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                                Clear
+                            </button>
+                        )}
+                    </div>
+
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
                         <span
                             data-testid="save-status-text"
                             aria-live="polite"
-                            className={`text-xs ${
-                                persistenceError ||
+                            className={`text-xs ${persistenceError ||
                                 actionNotice?.type === 'error'
-                                    ? 'text-red-700'
-                                    : hasPendingChanges ||
-                                        persistenceStatus === 'saving' ||
-                                        actionNotice?.type === 'warning'
-                                      ? 'text-amber-700'
-                                      : 'text-slate-600'
-                            }`}
+                                ? 'text-red-700'
+                                : hasPendingChanges ||
+                                    persistenceStatus === 'saving' ||
+                                    actionNotice?.type === 'warning'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-600'
+                                }`}
                         >
                             {footerStatusText}
                         </span>
@@ -1608,13 +3104,46 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                     type="button"
                                     disabled={isLoadingSnapshots}
                                     onClick={() => {
-                                        void refreshRemoteHistory()
-                                        if (!workspace.isDemo) {
-                                            void fetchRecoveryEventsRemote(
-                                                id,
-                                                0
-                                            )
-                                        }
+                                        setSyncHistoryFeedback(null)
+                                        void (async () => {
+                                            await Promise.all([
+                                                refreshRemoteHistory(),
+                                                !workspace.isDemo
+                                                    ? fetchRecoveryEventsRemote(
+                                                          id,
+                                                          0
+                                                      )
+                                                    : Promise.resolve(),
+                                            ])
+                                            const stateAfter =
+                                                useWorkspaceStateStore.getState()
+                                            const syncErr =
+                                                stateAfter.snapshotSyncError
+                                            if (syncErr) {
+                                                setSyncHistoryFeedback({
+                                                    type: 'error',
+                                                    message: `Sync history refresh failed: ${syncErr}`,
+                                                })
+                                                return
+                                            }
+                                            const latestWsVer = useWorkspaceStore
+                                                .getState()
+                                                .workspaces.find(
+                                                    (w) => w.id === id
+                                                )?.currentServerVersion
+                                            const syncedCount =
+                                                stateAfter.snapshots.filter(
+                                                    (s) => s.workspaceId === id
+                                                ).length
+                                            setSyncHistoryFeedback({
+                                                type: 'info',
+                                                message:
+                                                    typeof latestWsVer ===
+                                                    'number'
+                                                        ? `History synced (${syncedCount} snapshot${syncedCount === 1 ? '' : 's'}, Server v${latestWsVer}).`
+                                                        : 'Snapshot history refreshed.',
+                                            })
+                                        })()
                                     }}
                                     className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                                 >
@@ -1631,6 +3160,19 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                             </div>
                         )}
                     </div>
+
+                    {syncHistoryFeedback && (
+                        <p
+                            role="status"
+                            className={`mb-4 rounded-lg border px-3 py-2 text-xs ${
+                                syncHistoryFeedback.type === 'error'
+                                    ? 'border-red-200 bg-red-50 text-red-700'
+                                    : 'border-slate-200 bg-slate-50 text-slate-600'
+                            }`}
+                        >
+                            {syncHistoryFeedback.message}
+                        </p>
+                    )}
 
                     {isLoadingSnapshots && snapshots.length === 0 ? (
                         <p className="text-sm text-slate-500">
@@ -1652,28 +3194,28 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                         <div className="flex flex-wrap items-center gap-2">
                                             <p className="font-medium text-slate-900">
                                                 {snapshot.reason ===
-                                                'pre-restore'
+                                                    'pre-restore'
                                                     ? 'Safety Backup (Pre-Restore)'
                                                     : 'Workspace Snapshot'}
                                             </p>
                                             {typeof snapshot.serverVersion ===
                                                 'number' && (
-                                                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
-                                                    v{snapshot.serverVersion}
-                                                </span>
-                                            )}
+                                                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">
+                                                        v{snapshot.serverVersion}
+                                                    </span>
+                                                )}
                                             {snapshot.reason ===
                                                 'pre-restore' && (
-                                                <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
-                                                    Auto-backup
-                                                </span>
-                                            )}
+                                                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
+                                                        Auto-backup
+                                                    </span>
+                                                )}
                                             {snapshot.syncStatus ===
                                                 'pending' && (
-                                                <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
-                                                    Pending sync
-                                                </span>
-                                            )}
+                                                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
+                                                        Pending sync
+                                                    </span>
+                                                )}
                                         </div>
 
                                         <p className="text-xs text-slate-600">
@@ -1689,6 +3231,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                             {normalizeScrollY(snapshot.scrollY)}
                                             px
                                         </p>
+
+                                        {getOperationalSummaryParts(snapshot)
+                                            .length > 0 && (
+                                                <p className="mt-1 text-xs font-medium text-indigo-700">
+                                                    {getOperationalSummaryParts(
+                                                        snapshot
+                                                    ).join(' · ')}
+                                                </p>
+                                            )}
 
                                         {snapshot.notes && (
                                             <p className="mt-1 truncate text-xs text-slate-500">
@@ -1715,25 +3266,23 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                                     className="rounded-lg border border-amber-300 px-3 py-2 text-xs font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
                                                 >
                                                     {retryingSnapshotId ===
-                                                    snapshot.id
+                                                        snapshot.id
                                                         ? 'Syncing...'
                                                         : 'Retry Sync'}
                                                 </button>
                                             )}
 
-                                        {isAuthenticated && (
-                                            <button
-                                                type="button"
-                                                onClick={() =>
-                                                    void handleInspectSnapshot(
-                                                        snapshot
-                                                    )
-                                                }
-                                                className="rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-600 hover:bg-slate-50"
-                                            >
-                                                Inspect
-                                            </button>
-                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                void handleInspectSnapshot(
+                                                    snapshot
+                                                )
+                                            }
+                                            className="rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-600 hover:bg-slate-50"
+                                        >
+                                            Inspect
+                                        </button>
 
                                         {canEdit && (
                                             <button
@@ -1758,7 +3307,7 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     {isAuthenticated &&
                         snapshotPagination &&
                         snapshotPagination.page + 1 <
-                            snapshotPagination.totalPages && (
+                        snapshotPagination.totalPages && (
                             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 text-xs text-slate-500">
                                 <span>
                                     Showing {snapshots.length} of{' '}
@@ -1816,6 +3365,27 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                         </button>
                     </div>
 
+                    {persistedEditDraft && (
+                        <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900">
+                            <span>Unfinished draft saved locally</span>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    clearEditWorkspaceDraft(id)
+                                    setEditName(workspace.name)
+                                    setEditClientSlug(
+                                        workspace.clientSlug ?? ''
+                                    )
+                                    setEditDescription(workspace.description)
+                                    setEditError(null)
+                                }}
+                                className="font-semibold text-indigo-700 hover:text-indigo-900"
+                            >
+                                Discard Draft
+                            </button>
+                        </div>
+                    )}
+
                     {editError && (
                         <div
                             id="edit-workspace-error"
@@ -1835,7 +3405,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     <input
                         id="edit-workspace-name"
                         value={editName}
-                        onChange={(e) => setEditName(e.target.value)}
+                        onChange={(e) => {
+                            const nextName = e.target.value
+                            setEditName(nextName)
+                            setEditWorkspaceDraft(id, {
+                                name: nextName,
+                                clientSlug: editClientSlug,
+                                description: editDescription,
+                            })
+                        }}
                         required
                         maxLength={80}
                         aria-invalid={Boolean(editError)}
@@ -1854,7 +3432,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     <input
                         id="edit-client-slug"
                         value={editClientSlug}
-                        onChange={(e) => setEditClientSlug(e.target.value)}
+                        onChange={(e) => {
+                            const nextSlug = e.target.value
+                            setEditClientSlug(nextSlug)
+                            setEditWorkspaceDraft(id, {
+                                name: editName,
+                                clientSlug: nextSlug,
+                                description: editDescription,
+                            })
+                        }}
                         maxLength={CLIENT_SLUG_MAX_LENGTH}
                         aria-invalid={Boolean(editError)}
                         aria-describedby={
@@ -1872,7 +3458,15 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                     <textarea
                         id="edit-workspace-description"
                         value={editDescription}
-                        onChange={(e) => setEditDescription(e.target.value)}
+                        onChange={(e) => {
+                            const nextDescription = e.target.value
+                            setEditDescription(nextDescription)
+                            setEditWorkspaceDraft(id, {
+                                name: editName,
+                                clientSlug: editClientSlug,
+                                description: nextDescription,
+                            })
+                        }}
                         rows={2}
                         maxLength={250}
                         className="mb-6 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
@@ -1972,19 +3566,18 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                 </h2>
                                 {inspectedSource && (
                                     <span
-                                        className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                                            inspectedSource === 'server'
-                                                ? 'bg-green-50 text-green-700'
-                                                : inspectedSource === 'cache'
-                                                  ? 'bg-amber-50 text-amber-800'
-                                                  : 'bg-slate-100 text-slate-700'
-                                        }`}
+                                        className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${inspectedSource === 'server'
+                                            ? 'bg-green-50 text-green-700'
+                                            : inspectedSource === 'cache'
+                                                ? 'bg-amber-50 text-amber-800'
+                                                : 'bg-slate-100 text-slate-700'
+                                            }`}
                                     >
                                         {inspectedSource === 'server'
                                             ? 'Live server'
                                             : inspectedSource === 'cache'
-                                              ? 'Cached (Offline fallback)'
-                                              : 'Local snapshot'}
+                                                ? 'Cached (Offline fallback)'
+                                                : 'Local snapshot'}
                                     </span>
                                 )}
                             </div>
@@ -2019,8 +3612,8 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                         {inspectedSource === 'server'
                                             ? 'Live server result'
                                             : inspectedSource === 'cache'
-                                              ? 'Cached local fallback (server unavailable)'
-                                              : 'Local IndexedDB snapshot'}
+                                                ? 'Cached local fallback (server unavailable)'
+                                                : 'Local IndexedDB snapshot'}
                                     </dd>
                                 </div>
                             )}
@@ -2045,6 +3638,103 @@ function WorkspaceEditor({ id, workspace }: WorkspaceEditorProps) {
                                     px
                                 </dd>
                             </div>
+                            {inspectedSnapshot.workflowStage && (
+                                <div className="flex justify-between gap-4">
+                                    <dt className="font-medium text-slate-600">
+                                        Workflow Stage
+                                    </dt>
+                                    <dd>
+                                        {
+                                            WORKFLOW_STAGE_LABELS[
+                                            inspectedSnapshot.workflowStage
+                                            ]
+                                        }
+                                    </dd>
+                                </div>
+                            )}
+                            {inspectedSnapshot.selectedComponents && (
+                                <div className="flex justify-between gap-4">
+                                    <dt className="font-medium text-slate-600">
+                                        Selected Views
+                                    </dt>
+                                    <dd className="text-right">
+                                        {[
+                                            inspectedSnapshot.selectedComponents
+                                                .chartMetric
+                                                ? `Chart: ${inspectedSnapshot
+                                                    .selectedComponents
+                                                    .chartMetric ===
+                                                    'orders'
+                                                    ? 'Orders'
+                                                    : 'Revenue'
+                                                }`
+                                                : null,
+                                            inspectedSnapshot.selectedComponents
+                                                .selectedRegion
+                                                ? `Region: ${inspectedSnapshot.selectedComponents.selectedRegion}`
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' · ') || 'Default'}
+                                    </dd>
+                                </div>
+                            )}
+                            {inspectedSnapshot.calculations && (
+                                <div className="flex justify-between gap-4">
+                                    <dt className="font-medium text-slate-600">
+                                        Calculations
+                                    </dt>
+                                    <dd className="text-right text-xs">
+                                        {[
+                                            inspectedSnapshot.calculations
+                                                .growthAdjustmentPct !==
+                                                undefined
+                                                ? `Growth ${inspectedSnapshot.calculations.growthAdjustmentPct}%`
+                                                : null,
+                                            inspectedSnapshot.calculations
+                                                .targetMarginPct !== undefined
+                                                ? `Margin ${inspectedSnapshot.calculations.targetMarginPct}%`
+                                                : null,
+                                            inspectedSnapshot.calculations
+                                                .projectedRevenue !== undefined
+                                                ? `Projected $${inspectedSnapshot.calculations.projectedRevenue.toLocaleString()}`
+                                                : null,
+                                            inspectedSnapshot.calculations
+                                                .estimatedMargin !== undefined
+                                                ? `Est. Margin $${inspectedSnapshot.calculations.estimatedMargin.toLocaleString()}`
+                                                : null,
+                                        ]
+                                            .filter(Boolean)
+                                            .join(' · ')}
+                                    </dd>
+                                </div>
+                            )}
+                            {inspectedSnapshot.uiPosition && (
+                                <div className="flex justify-between gap-4">
+                                    <dt className="font-medium text-slate-600">
+                                        Cursor Selection
+                                    </dt>
+                                    <dd>
+                                        {inspectedSnapshot.uiPosition
+                                            .notesSelectionStart ?? 0}
+                                        –
+                                        {inspectedSnapshot.uiPosition
+                                            .notesSelectionEnd ?? 0}
+                                    </dd>
+                                </div>
+                            )}
+                            {inspectedSnapshot.pendingAction && (
+                                <div className="flex justify-between gap-4">
+                                    <dt className="font-medium text-slate-600">
+                                        Pending Action
+                                    </dt>
+                                    <dd className="text-right">
+                                        {inspectedSnapshot.pendingAction.label ||
+                                            inspectedSnapshot.pendingAction
+                                                .type}
+                                    </dd>
+                                </div>
+                            )}
                             <div className="flex justify-between gap-4">
                                 <dt className="font-medium text-slate-600">
                                     Reason
@@ -2150,6 +3840,21 @@ function WorkspacePage() {
         Boolean(isAuthenticated && id) &&
         remoteResolvedId !== id &&
         !workspace
+
+    const isMissingAfterHydration =
+        workspacesHasHydrated &&
+        stateHasHydrated &&
+        (!isAuthenticated || syncQueueHasHydrated) &&
+        !waitingForRemoteLookup &&
+        (!workspace || !id)
+
+    useEffect(() => {
+        if (!isMissingAfterHydration || !id) return
+        const navState = useNavigationStore.getState()
+        if (navState.lastWorkspaceId === id) {
+            navState.clearLastVisitedWorkspace()
+        }
+    }, [isMissingAfterHydration, id])
 
     if (
         !workspacesHasHydrated ||

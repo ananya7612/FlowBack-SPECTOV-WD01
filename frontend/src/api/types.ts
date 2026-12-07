@@ -30,6 +30,15 @@ export interface LogoutResponse {
     sessionId: string
 }
 
+export interface DeviceSessionResponse {
+    id: string
+    deviceLabel: string | null
+    lastSeenAt: string
+    expiresAt: string
+    createdAt: string
+    currentSession: boolean
+}
+
 export interface RegisterRequest {
     email: string
     password: string
@@ -83,10 +92,43 @@ export interface PagedResponse<T> {
     totalPages: number
 }
 
+export type WorkflowStage = 'analysis' | 'review' | 'ready'
+
+export interface SelectedComponentsState {
+    chartMetric?: 'revenue' | 'orders'
+    selectedRegion?: string | null
+    activeSection?: string | null
+}
+
+export interface CalculationState {
+    growthAdjustmentPct?: number
+    targetMarginPct?: number
+    projectedRevenue?: number
+    estimatedMargin?: number
+}
+
+export interface UiPositionState {
+    scrollY?: number
+    notesSelectionStart?: number
+    notesSelectionEnd?: number
+}
+
+export interface PendingActionMetadata {
+    type: string
+    targetId?: string | null
+    label?: string
+    updatedAt?: string
+}
+
 export interface WorkspaceSnapshotPayload {
     period?: string
     notes?: string
     scrollY?: number
+    workflowStage?: WorkflowStage
+    selectedComponents?: SelectedComponentsState
+    calculations?: CalculationState
+    uiPosition?: UiPositionState
+    pendingAction?: PendingActionMetadata | null
     description?: string
     reason?: string
     [key: string]: unknown

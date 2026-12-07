@@ -13,6 +13,10 @@ import {
     useWorkspaceStateStore,
 } from './workspaceStateStore'
 import { SYNC_QUEUE_STORAGE_KEY, useSyncQueueStore } from './syncQueueStore'
+import {
+    NAVIGATION_STORAGE_KEY,
+    useNavigationStore,
+} from './navigationStore'
 import { useStorageStatusStore } from './storageStatusStore'
 import { cancelAllScheduledWorkspaceSyncs } from '../services/syncEngine'
 
@@ -111,6 +115,7 @@ function resetDomainStoresInMemory(): void {
     useWorkspaceStore.getState().resetForAccountTransition()
     useWorkspaceStateStore.getState().resetForAccountTransition()
     useSyncQueueStore.getState().resetForAccountTransition()
+    useNavigationStore.getState().resetForAccountTransition()
 }
 
 async function prepareAuthenticatedStorageScope(userId: string): Promise<void> {
@@ -122,6 +127,7 @@ async function prepareAuthenticatedStorageScope(userId: string): Promise<void> {
         useWorkspaceStore.persist.rehydrate(),
         useWorkspaceStateStore.persist.rehydrate(),
         useSyncQueueStore.persist.rehydrate(),
+        useNavigationStore.persist.rehydrate(),
     ])
 }
 
@@ -150,6 +156,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
             WORKSPACES_STORAGE_KEY,
             STATE_ENGINE_STORAGE_KEY,
             SYNC_QUEUE_STORAGE_KEY,
+            NAVIGATION_STORAGE_KEY,
         ]
         const statusBefore = useStorageStatusStore.getState().byKey
         const previouslyHydratedKeys = storageKeys.filter(

@@ -1,6 +1,7 @@
 package com.flowback.service;
 
 import com.flowback.dto.auth.AuthResponse;
+import com.flowback.dto.auth.DeviceSessionResponse;
 import com.flowback.dto.auth.LoginRequest;
 import com.flowback.dto.auth.LogoutResponse;
 import com.flowback.dto.auth.RefreshTokenRequest;
@@ -8,7 +9,9 @@ import com.flowback.dto.auth.RegisterRequest;
 import com.flowback.dto.auth.UserResponse;
 import com.flowback.entity.DeviceSession;
 import com.flowback.entity.User;
+import com.flowback.exception.BadRequestException;
 import com.flowback.exception.DuplicateEmailException;
+import com.flowback.exception.ResourceNotFoundException;
 import com.flowback.exception.UnauthorizedException;
 import com.flowback.repository.DeviceSessionRepository;
 import com.flowback.repository.UserRepository;
@@ -23,6 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -213,6 +217,63 @@ public class AuthService {
         }
 
         return UserResponse.from(user);
+    }
+
+    @Transactional(readOnly = true)
+    public List<DeviceSessionResponse> listActiveSessions(AuthenticatedPrincipal principal) {
+        if (principal == null || principal.userId() == null || principal.deviceSessionId() == null) {
+            throw new UnauthorizedException("Authentication is required");
+        }
+
+        DeviceSession current = deviceSessionRepository
+                .findByIdAndUserId(principal.deviceSessionId(), principal.userId())
+                .orElseThrow(() -> new UnauthorizedException("Device session is invalid"));
+
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        if (current.getRevokedAt() != null || current.getExpiresAt() == null || !current.getExpiresAt().isAfter(now)) {
+            throw new UnauthorizedException("Device session has expired or been revoked");
+        }
+
+        User user = userRepository.findById(principal.userId())
+                .orElseThrow(() -> new UnauthorizedException("User account not found"));
+
+        if (!user.isActive()) {
+            throw new UnauthorizedException("User account is inactive");
+        }
+
+        return deviceSessionRepository
+                .findActiveByUserIdOrderByLastSeenAtDesc(principal.userId(), now)
+                .stream()
+                .filter(session -> session.getRevokedAt() == null
+                        && session.getExpiresAt() != null
+                        && session.getExpiresAt().isAfter(now))
+                .map(session -> DeviceSessionResponse.from(session, principal.deviceSessionId()))
+                .toList();
+    }
+
+    @Transactional
+    public LogoutResponse revokeSession(AuthenticatedPrincipal principal, UUID targetSessionId) {
+        if (principal == null || principal.userId() == null || principal.deviceSessionId() == null) {
+            throw new UnauthorizedException("Authentication is required");
+        }
+        if (targetSessionId == null) {
+            throw new BadRequestException("Session ID is required");
+        }
+
+        DeviceSession targetSession = deviceSessionRepository
+                .findByIdAndUserIdForUpdate(targetSessionId, principal.userId())
+                .orElseThrow(() -> new ResourceNotFoundException("Device session not found"));
+
+        if (targetSession.getId().equals(principal.deviceSessionId())) {
+            throw new BadRequestException("Cannot revoke the current active session; use logout instead");
+        }
+
+        if (targetSession.getRevokedAt() != null) {
+            return new LogoutResponse("Device session already revoked", targetSession.getId());
+        }
+
+        revokeSession(targetSession, LocalDateTime.now(ZoneOffset.UTC), "revoked_by_user");
+        return new LogoutResponse("Device session revoked", targetSession.getId());
     }
 
     private void revokeSession(DeviceSession session, LocalDateTime when, String reason) {

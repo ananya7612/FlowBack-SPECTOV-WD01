@@ -1,6 +1,7 @@
 import { apiRequest } from './client'
 import type {
     AuthResponse,
+    DeviceSessionResponse,
     LoginRequest,
     LogoutResponse,
     RefreshTokenRequest,
@@ -46,5 +47,20 @@ export const authApi = {
         return apiRequest<UserResponse>('/v1/auth/me', {
             method: 'GET',
         })
+    },
+
+    listSessions(): Promise<DeviceSessionResponse[]> {
+        return apiRequest<DeviceSessionResponse[]>('/v1/auth/sessions', {
+            method: 'GET',
+        })
+    },
+
+    revokeSession(sessionId: string): Promise<LogoutResponse> {
+        return apiRequest<LogoutResponse>(
+            `/v1/auth/sessions/${encodeURIComponent(sessionId)}`,
+            {
+                method: 'DELETE',
+            }
+        )
     },
 }

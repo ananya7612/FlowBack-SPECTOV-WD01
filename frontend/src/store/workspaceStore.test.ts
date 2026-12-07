@@ -747,4 +747,110 @@ describe('workspaceStore', () => {
         expect(updatedEditor.name).toBe('Editor WS Updated')
         expect(updatedEditor.clientSlug).toBe(slug100)
     })
+
+    it('updates auto-generated Server v descriptions on version advance while preserving custom descriptions', async () => {
+        useAuthStore.getState().setSessionFromAuthResponse(ownerAuth)
+
+        useWorkspaceStore.setState({
+            workspaces: [
+                {
+                    id: 'ws-gen-desc',
+                    name: 'Generated Desc WS',
+                    description: 'business-analyst · Server v58',
+                    dashboardId: 'business-analyst',
+                    currentServerVersion: 58,
+                    schemaVersion: 1,
+                    role: 'OWNER',
+                    updatedAt: '2026-12-06T12:00:00',
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+                {
+                    id: 'ws-custom-desc',
+                    name: 'Custom Desc WS',
+                    description: 'Quarterly executive review workspace',
+                    dashboardId: 'business-analyst',
+                    currentServerVersion: 58,
+                    schemaVersion: 1,
+                    role: 'OWNER',
+                    updatedAt: '2026-12-06T12:00:00',
+                    isDemo: false,
+                    syncStatus: 'synced',
+                },
+            ],
+        })
+
+        // 1. setWorkspaceServerVersion updates generated description without clobbering custom description
+        useWorkspaceStore
+            .getState()
+            .setWorkspaceServerVersion('ws-gen-desc', 65, '2026-12-07T01:00:00')
+        useWorkspaceStore
+            .getState()
+            .setWorkspaceServerVersion(
+                'ws-custom-desc',
+                65,
+                '2026-12-07T01:00:00'
+            )
+
+        expect(
+            useWorkspaceStore
+                .getState()
+                .workspaces.find((w) => w.id === 'ws-gen-desc')?.description
+        ).toBe('business-analyst · Server v65')
+        expect(
+            useWorkspaceStore
+                .getState()
+                .workspaces.find((w) => w.id === 'ws-custom-desc')?.description
+        ).toBe('Quarterly executive review workspace')
+
+        // 2. fetchWorkspaces (mapWorkspaceResponse) also refreshes generated description to v68 while keeping custom description
+        fetchMock.mockResolvedValueOnce(
+            new Response(
+                JSON.stringify({
+                    content: [
+                        {
+                            id: 'ws-gen-desc',
+                            name: 'Generated Desc WS',
+                            dashboardId: 'business-analyst',
+                            clientSlug: null,
+                            currentServerVersion: 68,
+                            schemaVersion: 2,
+                            role: 'OWNER',
+                            createdAt: '2026-12-01T10:00:00',
+                            updatedAt: '2026-12-07T01:35:18',
+                        },
+                        {
+                            id: 'ws-custom-desc',
+                            name: 'Custom Desc WS',
+                            dashboardId: 'business-analyst',
+                            clientSlug: null,
+                            currentServerVersion: 68,
+                            schemaVersion: 2,
+                            role: 'OWNER',
+                            createdAt: '2026-12-01T10:00:00',
+                            updatedAt: '2026-12-07T01:35:18',
+                        },
+                    ],
+                    page: 0,
+                    size: 20,
+                    totalElements: 2,
+                    totalPages: 1,
+                }),
+                { status: 200 }
+            )
+        )
+
+        await useWorkspaceStore.getState().fetchWorkspaces(0, 20)
+
+        expect(
+            useWorkspaceStore
+                .getState()
+                .workspaces.find((w) => w.id === 'ws-gen-desc')?.description
+        ).toBe('business-analyst · Server v68')
+        expect(
+            useWorkspaceStore
+                .getState()
+                .workspaces.find((w) => w.id === 'ws-custom-desc')?.description
+        ).toBe('Quarterly executive review workspace')
+    })
 })

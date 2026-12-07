@@ -11,8 +11,13 @@ import { snapshotsApi } from '../api/snapshots'
 import { recoveryEventsApi } from '../api/recoveryEvents'
 import { ApiError } from '../api/client'
 import type {
+    CalculationState,
+    PendingActionMetadata,
     RecoveryEventResponse,
+    SelectedComponentsState,
     SyncResponse,
+    UiPositionState,
+    WorkflowStage,
     WorkspaceSnapshotPayload,
     WorkspaceSnapshotResponse,
 } from '../api/types'
@@ -42,6 +47,278 @@ export function normalizeScrollY(scrollY: unknown): number {
     return 0
 }
 
+export const VALID_WORKFLOW_STAGES = ['analysis', 'review', 'ready'] as const
+
+export function normalizeWorkflowStage(
+    stage: unknown
+): WorkflowStage | undefined {
+    if (stage === 'analysis' || stage === 'review' || stage === 'ready') {
+        return stage
+    }
+    return undefined
+}
+
+export function normalizeSelectedComponents(
+    value: unknown
+): SelectedComponentsState | undefined {
+    if (!value || typeof value !== 'object') return undefined
+    const raw = value as Record<string, unknown>
+    const next: SelectedComponentsState = {}
+
+    if (raw.chartMetric === 'revenue' || raw.chartMetric === 'orders') {
+        next.chartMetric = raw.chartMetric
+    }
+    if (typeof raw.selectedRegion === 'string') {
+        next.selectedRegion = raw.selectedRegion
+    } else if (raw.selectedRegion === null) {
+        next.selectedRegion = null
+    }
+    if (typeof raw.activeSection === 'string') {
+        next.activeSection = raw.activeSection
+    } else if (raw.activeSection === null) {
+        next.activeSection = null
+    }
+
+    return Object.keys(next).length > 0 ? next : undefined
+}
+
+export function normalizeCalculations(
+    value: unknown
+): CalculationState | undefined {
+    if (!value || typeof value !== 'object') return undefined
+    const raw = value as Record<string, unknown>
+    const next: CalculationState = {}
+
+    if (
+        typeof raw.growthAdjustmentPct === 'number' &&
+        Number.isFinite(raw.growthAdjustmentPct)
+    ) {
+        next.growthAdjustmentPct = raw.growthAdjustmentPct
+    }
+    if (
+        typeof raw.targetMarginPct === 'number' &&
+        Number.isFinite(raw.targetMarginPct)
+    ) {
+        next.targetMarginPct = raw.targetMarginPct
+    }
+    if (
+        typeof raw.projectedRevenue === 'number' &&
+        Number.isFinite(raw.projectedRevenue)
+    ) {
+        next.projectedRevenue = raw.projectedRevenue
+    }
+    if (
+        typeof raw.estimatedMargin === 'number' &&
+        Number.isFinite(raw.estimatedMargin)
+    ) {
+        next.estimatedMargin = raw.estimatedMargin
+    }
+
+    return Object.keys(next).length > 0 ? next : undefined
+}
+
+export function normalizeUiPosition(
+    value: unknown
+): UiPositionState | undefined {
+    if (!value || typeof value !== 'object') return undefined
+    const raw = value as Record<string, unknown>
+    const next: UiPositionState = {}
+
+    if (
+        typeof raw.scrollY === 'number' &&
+        Number.isFinite(raw.scrollY) &&
+        raw.scrollY >= 0
+    ) {
+        next.scrollY = Math.round(raw.scrollY)
+    }
+    if (
+        typeof raw.notesSelectionStart === 'number' &&
+        Number.isFinite(raw.notesSelectionStart) &&
+        raw.notesSelectionStart >= 0
+    ) {
+        next.notesSelectionStart = Math.round(raw.notesSelectionStart)
+    }
+    if (
+        typeof raw.notesSelectionEnd === 'number' &&
+        Number.isFinite(raw.notesSelectionEnd) &&
+        raw.notesSelectionEnd >= 0
+    ) {
+        next.notesSelectionEnd = Math.round(raw.notesSelectionEnd)
+    }
+
+    return Object.keys(next).length > 0 ? next : undefined
+}
+
+export function normalizePendingAction(
+    value: unknown
+): PendingActionMetadata | undefined {
+    if (!value || typeof value !== 'object') return undefined
+    const raw = value as Record<string, unknown>
+    if (typeof raw.type !== 'string' || !raw.type.trim()) {
+        return undefined
+    }
+    const next: PendingActionMetadata = {
+        type: raw.type.trim(),
+    }
+    if (typeof raw.targetId === 'string') {
+        next.targetId = raw.targetId
+    } else if (raw.targetId === null) {
+        next.targetId = null
+    }
+    if (typeof raw.label === 'string') {
+        next.label = raw.label
+    }
+    if (typeof raw.updatedAt === 'string') {
+        next.updatedAt = raw.updatedAt
+    }
+    return next
+}
+
+export interface OperationalStateSource {
+    period?: unknown
+    notes?: unknown
+    scrollY?: unknown
+    schemaVersion?: unknown
+    workflowStage?: unknown
+    selectedComponents?: unknown
+    calculations?: unknown
+    uiPosition?: unknown
+    pendingAction?: unknown
+}
+
+export function hasExtendedOperationalState(
+    source: OperationalStateSource | null | undefined
+): boolean {
+    if (!source) return false
+    return Boolean(
+        normalizeWorkflowStage(source.workflowStage) ||
+            normalizeSelectedComponents(source.selectedComponents) ||
+            normalizeCalculations(source.calculations) ||
+            normalizeUiPosition(source.uiPosition) ||
+            normalizePendingAction(source.pendingAction)
+    )
+}
+
+export function isOperationalV2Source(
+    source: OperationalStateSource | null | undefined
+): boolean {
+    if (!source) return false
+    return (
+        hasExtendedOperationalState(source) ||
+        (typeof source.schemaVersion === 'number' &&
+            Number.isFinite(source.schemaVersion) &&
+            source.schemaVersion >= 2)
+    )
+}
+
+export function resolvePayloadSchemaVersion(
+    source: OperationalStateSource | null | undefined,
+    fallbackSchemaVersion = 1
+): number {
+    if (hasExtendedOperationalState(source)) {
+        return typeof source?.schemaVersion === 'number' &&
+            source.schemaVersion >= 2
+            ? source.schemaVersion
+            : 2
+    }
+    if (
+        typeof source?.schemaVersion === 'number' &&
+        Number.isFinite(source.schemaVersion) &&
+        source.schemaVersion >= 1
+    ) {
+        return source.schemaVersion
+    }
+    return fallbackSchemaVersion >= 1 ? fallbackSchemaVersion : 1
+}
+
+export function buildSnapshotPayload(
+    source: OperationalStateSource | null | undefined
+): WorkspaceSnapshotPayload {
+    const uiPosition = normalizeUiPosition(source?.uiPosition)
+    const scrollY = normalizeScrollY(source?.scrollY ?? uiPosition?.scrollY)
+    const payload: WorkspaceSnapshotPayload = {
+        period: normalizePeriod(source?.period),
+        notes: typeof source?.notes === 'string' ? source.notes : '',
+        scrollY,
+    }
+
+    const workflowStage = normalizeWorkflowStage(source?.workflowStage)
+    if (workflowStage) {
+        payload.workflowStage = workflowStage
+    }
+
+    const selectedComponents = normalizeSelectedComponents(
+        source?.selectedComponents
+    )
+    if (selectedComponents) {
+        payload.selectedComponents = selectedComponents
+    }
+
+    const calculations = normalizeCalculations(source?.calculations)
+    if (calculations) {
+        payload.calculations = calculations
+    }
+
+    if (uiPosition) {
+        payload.uiPosition = {
+            ...uiPosition,
+            scrollY,
+        }
+    }
+
+    const pendingAction = normalizePendingAction(source?.pendingAction)
+    if (pendingAction) {
+        payload.pendingAction = pendingAction
+    }
+
+    return payload
+}
+
+function stableOperationalSerialize(value: unknown): string {
+    return JSON.stringify(value ?? null)
+}
+
+function buildSessionFromOperational(
+    source: OperationalStateSource | null | undefined,
+    meta: {
+        lastSaved: string | null
+        baseServerVersion: number
+        localRevision: number
+        dirty: boolean
+    }
+): WorkspaceSession {
+    const payload = buildSnapshotPayload(source)
+    const schemaVersion = resolvePayloadSchemaVersion(source, 1)
+    const session: WorkspaceSession = {
+        period: normalizePeriod(payload.period),
+        notes: typeof payload.notes === 'string' ? payload.notes : '',
+        scrollY: normalizeScrollY(payload.scrollY),
+        lastSaved: meta.lastSaved,
+        baseServerVersion: meta.baseServerVersion,
+        localRevision: meta.localRevision,
+        dirty: meta.dirty,
+    }
+    if (schemaVersion > 1) {
+        session.schemaVersion = schemaVersion
+    }
+    if (payload.workflowStage) {
+        session.workflowStage = payload.workflowStage
+    }
+    if (payload.selectedComponents) {
+        session.selectedComponents = payload.selectedComponents
+    }
+    if (payload.calculations) {
+        session.calculations = payload.calculations
+    }
+    if (payload.uiPosition) {
+        session.uiPosition = payload.uiPosition
+    }
+    if (payload.pendingAction) {
+        session.pendingAction = payload.pendingAction
+    }
+    return session
+}
+
 export type SnapshotReason = 'manual' | 'pre-restore'
 export type SnapshotSyncStatus = 'synced' | 'local-only' | 'pending'
 
@@ -55,6 +332,11 @@ export interface WorkspaceSnapshot {
     reason?: SnapshotReason
     serverVersion?: number
     schemaVersion?: number
+    workflowStage?: WorkflowStage
+    selectedComponents?: SelectedComponentsState
+    calculations?: CalculationState
+    uiPosition?: UiPositionState
+    pendingAction?: PendingActionMetadata | null
     createdByUserId?: string
     deviceSessionId?: string | null
     syncStatus?: SnapshotSyncStatus
@@ -68,6 +350,22 @@ export interface WorkspaceSession {
     baseServerVersion?: number
     localRevision?: number
     dirty?: boolean
+    schemaVersion?: number
+    workflowStage?: WorkflowStage
+    selectedComponents?: SelectedComponentsState
+    calculations?: CalculationState
+    uiPosition?: UiPositionState
+    pendingAction?: PendingActionMetadata | null
+}
+
+export interface ConflictMergeDraft {
+    workspaceId: string
+    notes: string
+    workflowStage?: WorkflowStage
+    selectedComponents?: SelectedComponentsState
+    calculations?: CalculationState
+    uiPosition?: UiPositionState
+    updatedAt: string
 }
 
 export interface UpdateSessionOptions {
@@ -147,12 +445,19 @@ export function mapSnapshotResponse(
     res: WorkspaceSnapshotResponse
 ): WorkspaceSnapshot {
     const payload = res.snapshotJson ?? {}
-    return {
+    const workflowStage = normalizeWorkflowStage(payload.workflowStage)
+    const selectedComponents = normalizeSelectedComponents(
+        payload.selectedComponents
+    )
+    const calculations = normalizeCalculations(payload.calculations)
+    const uiPosition = normalizeUiPosition(payload.uiPosition)
+    const pendingAction = normalizePendingAction(payload.pendingAction)
+    const mapped: WorkspaceSnapshot = {
         id: res.id,
         workspaceId: res.workspaceId,
         period: normalizePeriod(payload.period),
         notes: typeof payload.notes === 'string' ? payload.notes : '',
-        scrollY: normalizeScrollY(payload.scrollY),
+        scrollY: normalizeScrollY(payload.scrollY ?? uiPosition?.scrollY),
         createdAt: res.createdAt,
         reason: res.reason === 'pre-restore' ? 'pre-restore' : 'manual',
         serverVersion: res.serverVersion,
@@ -161,6 +466,12 @@ export function mapSnapshotResponse(
         deviceSessionId: res.deviceSessionId,
         syncStatus: 'synced',
     }
+    if (workflowStage) mapped.workflowStage = workflowStage
+    if (selectedComponents) mapped.selectedComponents = selectedComponents
+    if (calculations) mapped.calculations = calculations
+    if (uiPosition) mapped.uiPosition = uiPosition
+    if (pendingAction) mapped.pendingAction = pendingAction
+    return mapped
 }
 
 export const STATE_ENGINE_STORAGE_KEY = 'flowback-state-engine'
@@ -199,6 +510,7 @@ interface WorkspaceState {
         WorkspacePaginationMeta | undefined
     >
     pendingEditorWorkspaces: Record<string, boolean | undefined>
+    mergeDrafts: Record<string, ConflictMergeDraft | undefined>
     recoveryCount: number
     isLoadingSnapshots: boolean
     snapshotSyncError: string | null
@@ -267,8 +579,15 @@ interface WorkspaceState {
         workspaceId: string,
         payload: WorkspaceSnapshotPayload,
         serverVersion: number,
-        resolvedSnapshot?: WorkspaceSnapshotResponse | null
+        resolvedSnapshot?: WorkspaceSnapshotResponse | null,
+        resolvedConflictId?: string
     ) => void
+    setMergeDraft: (
+        conflictId: string,
+        draft: Omit<ConflictMergeDraft, 'updatedAt'>
+    ) => void
+    clearMergeDraft: (conflictId: string) => void
+    clearWorkspaceMergeDrafts: (workspaceId: string) => void
     removeWorkspaceState: (workspaceId: string) => void
     pruneOrphanedState: (validWorkspaceIds: Set<string>) => void
     resetForAccountTransition: () => void
@@ -283,6 +602,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
             recoveryEventsByWorkspace: {},
             recoveryEventPaginationByWorkspace: {},
             pendingEditorWorkspaces: {},
+            mergeDrafts: {},
             recoveryCount: 0,
             isLoadingSnapshots: false,
             snapshotSyncError: null,
@@ -341,6 +661,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                 let syncedPayload: WorkspaceSnapshotPayload | null = null
                 let nextBaseVersion = 0
                 let nextLocalRevision = 0
+                let nextSchemaVersion = workspace?.schemaVersion ?? 1
 
                 set((state) => {
                     const existing = state.sessions[workspaceId] ?? DEFAULT_SESSION
@@ -348,12 +669,39 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         changes.period !== undefined
                             ? normalizePeriod(changes.period)
                             : normalizePeriod(existing.period)
+                    const nextUiPosition =
+                        changes.uiPosition !== undefined
+                            ? normalizeUiPosition(changes.uiPosition)
+                            : normalizeUiPosition(existing.uiPosition)
                     const nextScrollY =
                         changes.scrollY !== undefined
                             ? normalizeScrollY(changes.scrollY)
-                            : normalizeScrollY(existing.scrollY)
+                            : changes.uiPosition !== undefined &&
+                                nextUiPosition?.scrollY !== undefined
+                              ? nextUiPosition.scrollY
+                              : normalizeScrollY(existing.scrollY)
                     const nextNotes =
                         changes.notes !== undefined ? changes.notes : existing.notes
+                    const nextWorkflowStage =
+                        changes.workflowStage !== undefined
+                            ? normalizeWorkflowStage(changes.workflowStage)
+                            : normalizeWorkflowStage(existing.workflowStage)
+                    const nextSelectedComponents =
+                        changes.selectedComponents !== undefined
+                            ? normalizeSelectedComponents(
+                                  changes.selectedComponents
+                              )
+                            : normalizeSelectedComponents(
+                                  existing.selectedComponents
+                              )
+                    const nextCalculations =
+                        changes.calculations !== undefined
+                            ? normalizeCalculations(changes.calculations)
+                            : normalizeCalculations(existing.calculations)
+                    const nextPendingAction =
+                        changes.pendingAction !== undefined
+                            ? normalizePendingAction(changes.pendingAction)
+                            : normalizePendingAction(existing.pendingAction)
 
                     nextBaseVersion =
                         options?.baseServerVersion ??
@@ -364,26 +712,56 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         ? (existing.localRevision ?? 0) + 1
                         : (existing.localRevision ?? 0)
 
-                    syncedPayload = {
+                    const nextSession: WorkspaceSession = {
                         period: nextPeriod,
                         notes: nextNotes,
                         scrollY: nextScrollY,
+                        lastSaved: new Date().toISOString(),
+                        baseServerVersion: nextBaseVersion,
+                        localRevision: nextLocalRevision,
+                        dirty: shouldMarkDirty
+                            ? true
+                            : Boolean(existing.dirty),
                     }
+                    if (nextWorkflowStage) {
+                        nextSession.workflowStage = nextWorkflowStage
+                    }
+                    if (nextSelectedComponents) {
+                        nextSession.selectedComponents = nextSelectedComponents
+                    }
+                    if (nextCalculations) {
+                        nextSession.calculations = nextCalculations
+                    }
+                    if (nextUiPosition) {
+                        nextSession.uiPosition = {
+                            ...nextUiPosition,
+                            scrollY: nextScrollY,
+                        }
+                    }
+                    if (nextPendingAction) {
+                        nextSession.pendingAction = nextPendingAction
+                    }
+
+                    nextSchemaVersion = resolvePayloadSchemaVersion(
+                        {
+                            ...nextSession,
+                            schemaVersion:
+                                changes.schemaVersion ?? existing.schemaVersion,
+                        },
+                        workspace?.schemaVersion ?? 1
+                    )
+                    if (nextSchemaVersion > 1) {
+                        nextSession.schemaVersion = nextSchemaVersion
+                    } else if (existing.schemaVersion !== undefined) {
+                        nextSession.schemaVersion = existing.schemaVersion
+                    }
+
+                    syncedPayload = buildSnapshotPayload(nextSession)
 
                     return {
                         sessions: {
                             ...state.sessions,
-                            [workspaceId]: {
-                                period: nextPeriod,
-                                notes: nextNotes,
-                                scrollY: nextScrollY,
-                                lastSaved: new Date().toISOString(),
-                                baseServerVersion: nextBaseVersion,
-                                localRevision: nextLocalRevision,
-                                dirty: shouldMarkDirty
-                                    ? true
-                                    : Boolean(existing.dirty),
-                            },
+                            [workspaceId]: nextSession,
                         },
                     }
                 })
@@ -397,7 +775,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                     useSyncQueueStore.getState().enqueueStateSync(workspaceId, {
                         baseServerVersion: nextBaseVersion,
                         localRevision: nextLocalRevision,
-                        schemaVersion: workspace?.schemaVersion ?? 1,
+                        schemaVersion: nextSchemaVersion,
                         payload: syncedPayload,
                     })
                 }
@@ -410,15 +788,39 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                 }
 
                 const session = get().sessions[workspaceId] ?? DEFAULT_SESSION
+                const snapshotPayload = buildSnapshotPayload(session)
+                const schemaVersion = resolvePayloadSchemaVersion(session, 1)
 
                 const snapshot: WorkspaceSnapshot = {
                     id: crypto.randomUUID(),
                     workspaceId,
-                    period: normalizePeriod(session.period),
-                    notes: typeof session.notes === 'string' ? session.notes : '',
-                    scrollY: normalizeScrollY(session.scrollY),
+                    period: normalizePeriod(snapshotPayload.period),
+                    notes:
+                        typeof snapshotPayload.notes === 'string'
+                            ? snapshotPayload.notes
+                            : '',
+                    scrollY: normalizeScrollY(snapshotPayload.scrollY),
                     createdAt: new Date().toISOString(),
                     reason,
+                }
+                if (schemaVersion > 1) {
+                    snapshot.schemaVersion = schemaVersion
+                }
+                if (snapshotPayload.workflowStage) {
+                    snapshot.workflowStage = snapshotPayload.workflowStage
+                }
+                if (snapshotPayload.selectedComponents) {
+                    snapshot.selectedComponents =
+                        snapshotPayload.selectedComponents
+                }
+                if (snapshotPayload.calculations) {
+                    snapshot.calculations = snapshotPayload.calculations
+                }
+                if (snapshotPayload.uiPosition) {
+                    snapshot.uiPosition = snapshotPayload.uiPosition
+                }
+                if (snapshotPayload.pendingAction) {
+                    snapshot.pendingAction = snapshotPayload.pendingAction
                 }
 
                 set((state) => ({
@@ -469,24 +871,60 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                 let backupSnapshot: WorkspaceSnapshot | undefined
 
                 if (existingSession) {
+                    const backupPayload = buildSnapshotPayload(existingSession)
+                    const backupSchemaVersion = resolvePayloadSchemaVersion(
+                        existingSession,
+                        1
+                    )
                     backupSnapshot = {
                         id: crypto.randomUUID(),
                         workspaceId: target.workspaceId,
-                        period: normalizePeriod(existingSession.period),
+                        period: normalizePeriod(backupPayload.period),
                         notes:
-                            typeof existingSession.notes === 'string'
-                                ? existingSession.notes
+                            typeof backupPayload.notes === 'string'
+                                ? backupPayload.notes
                                 : '',
-                        scrollY: normalizeScrollY(existingSession.scrollY),
+                        scrollY: normalizeScrollY(backupPayload.scrollY),
                         createdAt: new Date().toISOString(),
                         reason: 'pre-restore',
                         syncStatus: isServerBacked ? 'pending' : undefined,
                     }
+                    if (backupSchemaVersion > 1) {
+                        backupSnapshot.schemaVersion = backupSchemaVersion
+                    }
+                    if (backupPayload.workflowStage) {
+                        backupSnapshot.workflowStage =
+                            backupPayload.workflowStage
+                    }
+                    if (backupPayload.selectedComponents) {
+                        backupSnapshot.selectedComponents =
+                            backupPayload.selectedComponents
+                    }
+                    if (backupPayload.calculations) {
+                        backupSnapshot.calculations = backupPayload.calculations
+                    }
+                    if (backupPayload.uiPosition) {
+                        backupSnapshot.uiPosition = backupPayload.uiPosition
+                    }
+                    if (backupPayload.pendingAction) {
+                        backupSnapshot.pendingAction =
+                            backupPayload.pendingAction
+                    }
                 }
 
-                const restoredPeriod = normalizePeriod(target.period)
-                const restoredScrollY = normalizeScrollY(target.scrollY)
-                const restoredNotes = target.notes
+                const restoredPayload = buildSnapshotPayload(target)
+                const restoredPeriod = normalizePeriod(restoredPayload.period)
+                const restoredScrollY = normalizeScrollY(
+                    restoredPayload.scrollY
+                )
+                const restoredNotes =
+                    typeof restoredPayload.notes === 'string'
+                        ? restoredPayload.notes
+                        : ''
+                const restoredSchemaVersion = resolvePayloadSchemaVersion(
+                    target,
+                    workspace?.schemaVersion ?? 1
+                )
 
                 const currentPeriod = normalizePeriod(
                     existingSession?.period ?? DEFAULT_SESSION.period
@@ -503,7 +941,35 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                     existingSession === undefined ||
                     currentPeriod !== restoredPeriod ||
                     currentNotes !== restoredNotes ||
-                    currentScrollY !== restoredScrollY
+                    currentScrollY !== restoredScrollY ||
+                    normalizeWorkflowStage(existingSession.workflowStage) !==
+                        restoredPayload.workflowStage ||
+                    stableOperationalSerialize(
+                        normalizeSelectedComponents(
+                            existingSession.selectedComponents
+                        )
+                    ) !==
+                        stableOperationalSerialize(
+                            restoredPayload.selectedComponents
+                        ) ||
+                    stableOperationalSerialize(
+                        normalizeCalculations(existingSession.calculations)
+                    ) !==
+                        stableOperationalSerialize(
+                            restoredPayload.calculations
+                        ) ||
+                    stableOperationalSerialize(
+                        normalizeUiPosition(existingSession.uiPosition)
+                    ) !==
+                        stableOperationalSerialize(
+                            restoredPayload.uiPosition
+                        ) ||
+                    stableOperationalSerialize(
+                        normalizePendingAction(existingSession.pendingAction)
+                    ) !==
+                        stableOperationalSerialize(
+                            restoredPayload.pendingAction
+                        )
 
                 const nextDirty = Boolean(existingSession?.dirty) || differsFromCurrent
                 const preservedBaseServerVersion =
@@ -514,18 +980,41 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                     ? (existingSession?.localRevision ?? 0) + 1
                     : (existingSession?.localRevision ?? 0)
 
+                const restoredSession: WorkspaceSession = {
+                    period: restoredPeriod,
+                    notes: restoredNotes,
+                    scrollY: restoredScrollY,
+                    lastSaved: new Date().toISOString(),
+                    baseServerVersion: preservedBaseServerVersion,
+                    localRevision: nextLocalRevision,
+                    dirty: nextDirty,
+                }
+                if (restoredSchemaVersion > 1) {
+                    restoredSession.schemaVersion = restoredSchemaVersion
+                }
+                if (restoredPayload.workflowStage) {
+                    restoredSession.workflowStage =
+                        restoredPayload.workflowStage
+                }
+                if (restoredPayload.selectedComponents) {
+                    restoredSession.selectedComponents =
+                        restoredPayload.selectedComponents
+                }
+                if (restoredPayload.calculations) {
+                    restoredSession.calculations = restoredPayload.calculations
+                }
+                if (restoredPayload.uiPosition) {
+                    restoredSession.uiPosition = restoredPayload.uiPosition
+                }
+                if (restoredPayload.pendingAction) {
+                    restoredSession.pendingAction =
+                        restoredPayload.pendingAction
+                }
+
                 set((state) => ({
                     sessions: {
                         ...state.sessions,
-                        [target.workspaceId]: {
-                            period: restoredPeriod,
-                            notes: restoredNotes,
-                            scrollY: restoredScrollY,
-                            lastSaved: new Date().toISOString(),
-                            baseServerVersion: preservedBaseServerVersion,
-                            localRevision: nextLocalRevision,
-                            dirty: nextDirty,
-                        },
+                        [target.workspaceId]: restoredSession,
                     },
                     snapshots: backupSnapshot
                         ? [backupSnapshot, ...state.snapshots]
@@ -539,12 +1028,8 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         .enqueueStateSync(target.workspaceId, {
                             baseServerVersion: preservedBaseServerVersion,
                             localRevision: nextLocalRevision,
-                            schemaVersion: workspace?.schemaVersion ?? 1,
-                            payload: {
-                                period: restoredPeriod,
-                                notes: restoredNotes,
-                                scrollY: restoredScrollY,
-                            },
+                            schemaVersion: restoredSchemaVersion,
+                            payload: restoredPayload,
                         })
                 }
 
@@ -677,9 +1162,18 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                                 !hasOpenConflicts &&
                                 !isEditorPending)
 
+                        const existingHasV2 =
+                            isOperationalV2Source(existingSession)
+                        const latestHasV2 = isOperationalV2Source(latestRemote)
+                        const isStaleV1Downgrade =
+                            Boolean(existingSession && latestRemote) &&
+                            existingHasV2 &&
+                            !latestHasV2
+
                         const shouldRefreshCleanSession =
                             Boolean(latestRemote) &&
                             sessionIsClean &&
+                            !isStaleV1Downgrade &&
                             (!existingSession ||
                                 (existingSession.lastSaved === null
                                     ? latestVersion >= existingBaseVersion
@@ -724,23 +1218,21 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                                 shouldRefreshCleanSession && latestRemote
                                     ? {
                                           ...state.sessions,
-                                          [workspaceId]: {
-                                              period: normalizePeriod(
-                                                  latestRemote.period
+                                          [workspaceId]:
+                                              buildSessionFromOperational(
+                                                  latestRemote,
+                                                  {
+                                                      lastSaved:
+                                                          latestRemote.createdAt,
+                                                      baseServerVersion:
+                                                          latestRemote.serverVersion ??
+                                                          0,
+                                                      localRevision:
+                                                          existingSession?.localRevision ??
+                                                          0,
+                                                      dirty: false,
+                                                  }
                                               ),
-                                              notes: latestRemote.notes,
-                                              scrollY: normalizeScrollY(
-                                                  latestRemote.scrollY
-                                              ),
-                                              lastSaved: latestRemote.createdAt,
-                                              baseServerVersion:
-                                                  latestRemote.serverVersion ??
-                                                  0,
-                                              localRevision:
-                                                  existingSession?.localRevision ??
-                                                  0,
-                                              dirty: false,
-                                          },
                                       }
                                     : state.sessions,
                             isLoadingSnapshots: false,
@@ -897,15 +1389,39 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
 
                 const startedAuthEpoch = useAuthStore.getState().authEpoch
                 const session = get().sessions[workspaceId] ?? DEFAULT_SESSION
+                const snapshotPayload = buildSnapshotPayload(session)
+                const schemaVersion = resolvePayloadSchemaVersion(session, 1)
                 const localSnapshot: WorkspaceSnapshot = {
                     id: crypto.randomUUID(),
                     workspaceId,
-                    period: normalizePeriod(session.period),
-                    notes: typeof session.notes === 'string' ? session.notes : '',
-                    scrollY: normalizeScrollY(session.scrollY),
+                    period: normalizePeriod(snapshotPayload.period),
+                    notes:
+                        typeof snapshotPayload.notes === 'string'
+                            ? snapshotPayload.notes
+                            : '',
+                    scrollY: normalizeScrollY(snapshotPayload.scrollY),
                     createdAt: new Date().toISOString(),
                     reason,
                     syncStatus: 'pending',
+                }
+                if (schemaVersion > 1) {
+                    localSnapshot.schemaVersion = schemaVersion
+                }
+                if (snapshotPayload.workflowStage) {
+                    localSnapshot.workflowStage = snapshotPayload.workflowStage
+                }
+                if (snapshotPayload.selectedComponents) {
+                    localSnapshot.selectedComponents =
+                        snapshotPayload.selectedComponents
+                }
+                if (snapshotPayload.calculations) {
+                    localSnapshot.calculations = snapshotPayload.calculations
+                }
+                if (snapshotPayload.uiPosition) {
+                    localSnapshot.uiPosition = snapshotPayload.uiPosition
+                }
+                if (snapshotPayload.pendingAction) {
+                    localSnapshot.pendingAction = snapshotPayload.pendingAction
                 }
 
                 set((state) => ({
@@ -916,12 +1432,8 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                 try {
                     const response = await snapshotsApi.create(workspaceId, {
                         id: localSnapshot.id,
-                        snapshotJson: {
-                            period: localSnapshot.period,
-                            notes: localSnapshot.notes,
-                            scrollY: localSnapshot.scrollY,
-                        },
-                        schemaVersion: 1,
+                        snapshotJson: snapshotPayload,
+                        schemaVersion,
                         reason,
                     })
                     if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
@@ -1015,12 +1527,8 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                 try {
                     const response = await snapshotsApi.create(workspaceId, {
                         id: target.id,
-                        snapshotJson: {
-                            period: normalizePeriod(target.period),
-                            notes: target.notes,
-                            scrollY: normalizeScrollY(target.scrollY),
-                        },
-                        schemaVersion: target.schemaVersion ?? 1,
+                        snapshotJson: buildSnapshotPayload(target),
+                        schemaVersion: resolvePayloadSchemaVersion(target, 1),
                         reason: target.reason ?? 'manual',
                     })
                     if (useAuthStore.getState().authEpoch !== startedAuthEpoch) {
@@ -1255,12 +1763,11 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                             workspaceId,
                             {
                                 id: backup.id,
-                                snapshotJson: {
-                                    period: normalizePeriod(backup.period),
-                                    notes: backup.notes,
-                                    scrollY: normalizeScrollY(backup.scrollY),
-                                },
-                                schemaVersion: workspace?.schemaVersion ?? 1,
+                                snapshotJson: buildSnapshotPayload(backup),
+                                schemaVersion: resolvePayloadSchemaVersion(
+                                    backup,
+                                    workspace?.schemaVersion ?? 1
+                                ),
                                 reason: 'pre-restore',
                             }
                         )
@@ -1328,12 +1835,13 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
 
                     const existingSession = state.sessions[workspaceId]
                     const sessionMatchesSnapshot =
-                        existingSession &&
-                        normalizePeriod(existingSession.period) ===
-                            syncedSnapshot.period &&
-                        existingSession.notes === syncedSnapshot.notes &&
-                        normalizeScrollY(existingSession.scrollY) ===
-                            syncedSnapshot.scrollY
+                        existingSession !== undefined &&
+                        stableOperationalSerialize(
+                            buildSnapshotPayload(existingSession)
+                        ) ===
+                            stableOperationalSerialize(
+                                buildSnapshotPayload(syncedSnapshot)
+                            )
 
                     const shouldReconcileSession =
                         Boolean(sessionMatchesSnapshot) &&
@@ -1422,6 +1930,13 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                             : [syncedSnapshot, ...state.snapshots]
                     }
 
+                    const nextSessionSchemaVersion = existingSession
+                        ? Math.max(
+                              resolvePayloadSchemaVersion(existingSession, 1),
+                              response.schemaVersion ?? 1
+                          )
+                        : 1
+
                     return {
                         snapshots: nextSnapshots,
                         sessions: existingSession
@@ -1433,6 +1948,12 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                                           existingSession.baseServerVersion ?? 0,
                                           response.resultingServerVersion
                                       ),
+                                      ...(nextSessionSchemaVersion > 1
+                                          ? {
+                                                schemaVersion:
+                                                    nextSessionSchemaVersion,
+                                            }
+                                          : {}),
                                       dirty: hasNewerEdits,
                                       lastSaved: response.createdAt,
                                   },
@@ -1455,7 +1976,8 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                 workspaceId,
                 payload,
                 serverVersion,
-                resolvedSnapshot
+                resolvedSnapshot,
+                resolvedConflictId
             ) => {
                 const syncedSnapshot = resolvedSnapshot
                     ? mapSnapshotResponse(resolvedSnapshot)
@@ -1479,23 +2001,40 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                             : [syncedSnapshot, ...state.snapshots]
                     }
 
+                    let nextMergeDrafts = state.mergeDrafts
+                    if (
+                        resolvedConflictId &&
+                        Object.prototype.hasOwnProperty.call(
+                            state.mergeDrafts,
+                            resolvedConflictId
+                        )
+                    ) {
+                        nextMergeDrafts = { ...state.mergeDrafts }
+                        delete nextMergeDrafts[resolvedConflictId]
+                    }
+
+                    const resolvedSource: OperationalStateSource = {
+                        ...payload,
+                        schemaVersion:
+                            resolvedSnapshot?.schemaVersion ??
+                            (hasExtendedOperationalState(payload) ? 2 : 1),
+                    }
+
                     return {
                         snapshots: nextSnapshots,
+                        mergeDrafts: nextMergeDrafts,
                         sessions: {
                             ...state.sessions,
-                            [workspaceId]: {
-                                period: normalizePeriod(payload.period),
-                                notes:
-                                    typeof payload.notes === 'string'
-                                        ? payload.notes
-                                        : '',
-                                scrollY: normalizeScrollY(payload.scrollY),
-                                lastSaved: new Date().toISOString(),
-                                baseServerVersion: serverVersion,
-                                localRevision:
-                                    existingSession.localRevision ?? 0,
-                                dirty: false,
-                            },
+                            [workspaceId]: buildSessionFromOperational(
+                                resolvedSource,
+                                {
+                                    lastSaved: new Date().toISOString(),
+                                    baseServerVersion: serverVersion,
+                                    localRevision:
+                                        existingSession.localRevision ?? 0,
+                                    dirty: false,
+                                }
+                            ),
                         },
                         snapshotSyncError: null,
                     }
@@ -1508,6 +2047,57 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         serverVersion,
                         resolvedSnapshot?.createdAt
                     )
+            },
+
+            setMergeDraft: (conflictId, draft) => {
+                if (!conflictId || !draft.workspaceId) return
+                set((state) => ({
+                    mergeDrafts: {
+                        ...state.mergeDrafts,
+                        [conflictId]: {
+                            ...draft,
+                            updatedAt: new Date().toISOString(),
+                        },
+                    },
+                }))
+            },
+
+            clearMergeDraft: (conflictId) => {
+                if (!conflictId) return
+                set((state) => {
+                    if (
+                        !Object.prototype.hasOwnProperty.call(
+                            state.mergeDrafts,
+                            conflictId
+                        )
+                    ) {
+                        return state
+                    }
+                    const nextMergeDrafts = { ...state.mergeDrafts }
+                    delete nextMergeDrafts[conflictId]
+                    return { mergeDrafts: nextMergeDrafts }
+                })
+            },
+
+            clearWorkspaceMergeDrafts: (workspaceId) => {
+                if (!workspaceId) return
+                set((state) => {
+                    let changed = false
+                    const nextMergeDrafts: Record<
+                        string,
+                        ConflictMergeDraft | undefined
+                    > = {}
+                    for (const [cId, draft] of Object.entries(
+                        state.mergeDrafts
+                    )) {
+                        if (draft?.workspaceId === workspaceId) {
+                            changed = true
+                        } else if (draft) {
+                            nextMergeDrafts[cId] = draft
+                        }
+                    }
+                    return changed ? { mergeDrafts: nextMergeDrafts } : state
+                })
             },
 
             removeWorkspaceState: (workspaceId) => {
@@ -1540,6 +2130,9 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                             state.pendingEditorWorkspaces,
                             workspaceId
                         )
+                    const hasMergeDraft = Object.values(state.mergeDrafts).some(
+                        (draft) => draft?.workspaceId === workspaceId
+                    )
 
                     if (
                         !hasSession &&
@@ -1547,7 +2140,8 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         !hasSnapPage &&
                         !hasEvents &&
                         !hasEventPage &&
-                        !hasPendingEditor
+                        !hasPendingEditor &&
+                        !hasMergeDraft
                     ) {
                         return state
                     }
@@ -1568,6 +2162,17 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         ...state.pendingEditorWorkspaces,
                     }
                     delete nextPendingEditors[workspaceId]
+                    const nextMergeDrafts: Record<
+                        string,
+                        ConflictMergeDraft | undefined
+                    > = {}
+                    for (const [cId, draft] of Object.entries(
+                        state.mergeDrafts
+                    )) {
+                        if (draft && draft.workspaceId !== workspaceId) {
+                            nextMergeDrafts[cId] = draft
+                        }
+                    }
 
                     return {
                         sessions: nextSessions,
@@ -1576,6 +2181,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         recoveryEventsByWorkspace: nextEvents,
                         recoveryEventPaginationByWorkspace: nextEventPages,
                         pendingEditorWorkspaces: nextPendingEditors,
+                        mergeDrafts: nextMergeDrafts,
                     }
                 })
             },
@@ -1643,6 +2249,20 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         }
                     }
 
+                    const nextMergeDrafts: Record<
+                        string,
+                        ConflictMergeDraft | undefined
+                    > = {}
+                    for (const [cId, draft] of Object.entries(
+                        state.mergeDrafts
+                    )) {
+                        if (draft && validWorkspaceIds.has(draft.workspaceId)) {
+                            nextMergeDrafts[cId] = draft
+                        } else if (draft) {
+                            changed = true
+                        }
+                    }
+
                     if (!changed) {
                         return state
                     }
@@ -1653,6 +2273,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         snapshotPaginationByWorkspace: nextSnapPages,
                         recoveryEventsByWorkspace: nextEvents,
                         recoveryEventPaginationByWorkspace: nextEventPages,
+                        mergeDrafts: nextMergeDrafts,
                     }
                 })
             },
@@ -1669,6 +2290,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
                         recoveryEventsByWorkspace: {},
                         recoveryEventPaginationByWorkspace: {},
                         pendingEditorWorkspaces: {},
+                        mergeDrafts: {},
                         recoveryCount: 0,
                         isLoadingSnapshots: false,
                         snapshotSyncError: null,
@@ -1684,6 +2306,7 @@ export const useWorkspaceStateStore = create<WorkspaceState>()(
             partialize: (state) => ({
                 sessions: state.sessions,
                 snapshots: state.snapshots,
+                mergeDrafts: state.mergeDrafts,
                 recoveryCount: state.recoveryCount,
             }),
             onRehydrateStorage: () => {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
     Plus,
@@ -9,6 +9,8 @@ import {
     X,
     AlertTriangle,
     RefreshCw,
+    ArrowRight,
+    RotateCcw,
 } from 'lucide-react'
 
 import Sidebar from '../components/layout/Sidebar'
@@ -16,6 +18,7 @@ import Topbar from '../components/layout/Topbar'
 import StatCard from '../components/dashboard/StatCard'
 import WorkspaceCard from '../components/dashboard/WorkspaceCard'
 import ActivityTimeline from '../components/dashboard/ActivityTimeline'
+import ActiveSessionsPanel from '../components/dashboard/ActiveSessionsPanel'
 import SyncStatus, {
     type SyncIndicatorStatus,
 } from '../components/common/SyncStatus'
@@ -24,6 +27,7 @@ import {
     CLIENT_SLUG_MAX_LENGTH,
     useWorkspaceStore,
     WORKSPACES_STORAGE_KEY,
+    type Workspace,
 } from '../store/workspaceStore'
 import {
     STATE_ENGINE_STORAGE_KEY,
@@ -38,9 +42,42 @@ import {
     SYNC_QUEUE_STORAGE_KEY,
     useSyncQueueStore,
 } from '../store/syncQueueStore'
+import {
+    hasNonEmptyCreateDraft,
+    NAVIGATION_STORAGE_KEY,
+    normalizeDashboardScrollY,
+    resolveResumableWorkspace,
+    useNavigationStore,
+} from '../store/navigationStore'
+import { isWorkspaceDeleted } from '../store/workspaceLifecycle'
 import { flushSyncQueue } from '../services/syncEngine'
 
 const PAGE_SIZE = 12
+const DASHBOARD_SCROLL_THROTTLE_MS = 250
+
+function selectLatestCloudWorkspace(workspaces: Workspace[]): Workspace | null {
+    const synced = workspaces.filter(
+        (workspace) =>
+            !workspace.isDemo &&
+            (workspace.currentServerVersion ?? 0) > 0 &&
+            workspace.syncStatus !== 'local-only'
+    )
+    if (synced.length === 0) return null
+
+    synced.sort((a, b) => {
+        const aTime = Date.parse(a.updatedAt)
+        const bTime = Date.parse(b.updatedAt)
+        const timeDiff =
+            (Number.isNaN(bTime) ? 0 : bTime) -
+            (Number.isNaN(aTime) ? 0 : aTime)
+        if (timeDiff !== 0) return timeDiff
+        return (
+            (b.currentServerVersion ?? 0) - (a.currentServerVersion ?? 0)
+        )
+    })
+
+    return synced[0] ?? null
+}
 
 function Dashboard() {
     const navigate = useNavigate()
@@ -68,11 +105,54 @@ function Dashboard() {
     const syncQueueStatus = useStorageStatusStore((state) =>
         selectKeyStatus(state, SYNC_QUEUE_STORAGE_KEY)
     )
+    const navigationStatus = useStorageStatusStore((state) =>
+        selectKeyStatus(state, NAVIGATION_STORAGE_KEY)
+    )
 
     const snapshots = useWorkspaceStateStore((state) => state.snapshots)
     const sessions = useWorkspaceStateStore((state) => state.sessions)
     const recoveryCount = useWorkspaceStateStore(
         (state) => state.recoveryCount
+    )
+
+    const lastVisitedRoute = useNavigationStore(
+        (state) => state.lastVisitedRoute
+    )
+    const lastWorkspaceId = useNavigationStore(
+        (state) => state.lastWorkspaceId
+    )
+    const lastVisitedAt = useNavigationStore((state) => state.lastVisitedAt)
+    const dismissedResumeWorkspaceId = useNavigationStore(
+        (state) => state.dismissedResumeWorkspaceId
+    )
+    const searchQuery = useNavigationStore(
+        (state) => state.dashboardSearchQuery
+    )
+    const page = useNavigationStore((state) => state.dashboardPage)
+    const dashboardScrollY = useNavigationStore(
+        (state) => state.dashboardScrollY
+    )
+    const createWorkspaceDraft = useNavigationStore(
+        (state) => state.createWorkspaceDraft
+    )
+    const setSearchQuery = useNavigationStore(
+        (state) => state.setDashboardSearchQuery
+    )
+    const setPage = useNavigationStore((state) => state.setDashboardPage)
+    const setDashboardScrollY = useNavigationStore(
+        (state) => state.setDashboardScrollY
+    )
+    const setCreateWorkspaceDraft = useNavigationStore(
+        (state) => state.setCreateWorkspaceDraft
+    )
+    const clearCreateWorkspaceDraft = useNavigationStore(
+        (state) => state.clearCreateWorkspaceDraft
+    )
+    const dismissResumeBanner = useNavigationStore(
+        (state) => state.dismissResumeBanner
+    )
+    const clearLastVisitedWorkspace = useNavigationStore(
+        (state) => state.clearLastVisitedWorkspace
     )
 
     const queueItems = useSyncQueueStore((state) => state.items)
@@ -85,14 +165,38 @@ function Dashboard() {
 
     const [showModal, setShowModal] = useState(false)
     const [isMobileNavOpen, setIsMobileNavOpen] = useState(false)
-    const [name, setName] = useState('')
-    const [description, setDescription] = useState('')
-    const [clientSlug, setClientSlug] = useState('')
+    const [name, setName] = useState(() => createWorkspaceDraft?.name ?? '')
+    const [description, setDescription] = useState(
+        () => createWorkspaceDraft?.description ?? ''
+    )
+    const [clientSlug, setClientSlug] = useState(
+        () => createWorkspaceDraft?.clientSlug ?? ''
+    )
     const [createError, setCreateError] = useState<string | null>(null)
     const [isCreating, setIsCreating] = useState(false)
     const [offlineNotice, setOfflineNotice] = useState<string | null>(null)
-    const [searchQuery, setSearchQuery] = useState('')
-    const [page, setPage] = useState(0)
+    const [resumeNotice, setResumeNotice] = useState<string | null>(null)
+    const [dismissedCloudWorkspaceId, setDismissedCloudWorkspaceId] = useState<
+        string | null
+    >(null)
+
+    const pendingScrollRef = useRef<number | null>(null)
+    const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const scrollFrameRef = useRef<number | null>(null)
+    const isProgrammaticScrollRef = useRef(false)
+    const restoredScrollHydrationRef = useRef(false)
+
+    const flushPendingScroll = useCallback(() => {
+        if (scrollTimerRef.current !== null) {
+            clearTimeout(scrollTimerRef.current)
+            scrollTimerRef.current = null
+        }
+        if (pendingScrollRef.current !== null) {
+            const nextY = pendingScrollRef.current
+            pendingScrollRef.current = null
+            setDashboardScrollY(nextY)
+        }
+    }, [setDashboardScrollY])
 
     useEffect(() => {
         if (!isAuthenticated) return
@@ -103,6 +207,74 @@ function Dashboard() {
             await fetchWorkspaces(page, PAGE_SIZE)
         })()
     }, [isAuthenticated, page, isOnline, fetchWorkspaces])
+
+    // Clamp persisted dashboard page if total pages shrink
+    useEffect(() => {
+        if (!isAuthenticated || !pagination) return
+        if (pagination.totalPages === 0 && page !== 0) {
+            setPage(0)
+        } else if (
+            pagination.totalPages > 0 &&
+            page >= pagination.totalPages
+        ) {
+            setPage(Math.max(0, pagination.totalPages - 1))
+        }
+    }, [isAuthenticated, pagination, page, setPage])
+
+    // Restore dashboard viewport scroll once navigation state hydrates
+    useEffect(() => {
+        if (!navigationStatus.hasHydrated) {
+            restoredScrollHydrationRef.current = false
+            return
+        }
+        if (restoredScrollHydrationRef.current) return
+        restoredScrollHydrationRef.current = true
+        if (dashboardScrollY <= 0) return
+
+        if (scrollFrameRef.current !== null) {
+            cancelAnimationFrame(scrollFrameRef.current)
+        }
+        isProgrammaticScrollRef.current = true
+        scrollFrameRef.current = requestAnimationFrame(() => {
+            window.scrollTo(0, normalizeDashboardScrollY(dashboardScrollY))
+            scrollFrameRef.current = requestAnimationFrame(() => {
+                scrollFrameRef.current = null
+                isProgrammaticScrollRef.current = false
+            })
+        })
+    }, [navigationStatus.hasHydrated, dashboardScrollY])
+
+    // Capture dashboard scroll position with throttling and flush on unload
+    useEffect(() => {
+        const handleScroll = () => {
+            if (isProgrammaticScrollRef.current) return
+            pendingScrollRef.current = normalizeDashboardScrollY(window.scrollY)
+            if (scrollTimerRef.current === null) {
+                scrollTimerRef.current = setTimeout(() => {
+                    scrollTimerRef.current = null
+                    if (pendingScrollRef.current !== null) {
+                        const nextY = pendingScrollRef.current
+                        pendingScrollRef.current = null
+                        setDashboardScrollY(nextY)
+                    }
+                }, DASHBOARD_SCROLL_THROTTLE_MS)
+            }
+        }
+
+        const handlePageHide = () => flushPendingScroll()
+        window.addEventListener('scroll', handleScroll, { passive: true })
+        window.addEventListener('pagehide', handlePageHide)
+        return () => {
+            window.removeEventListener('scroll', handleScroll)
+            window.removeEventListener('pagehide', handlePageHide)
+            if (scrollFrameRef.current !== null) {
+                cancelAnimationFrame(scrollFrameRef.current)
+                scrollFrameRef.current = null
+            }
+            isProgrammaticScrollRef.current = false
+            flushPendingScroll()
+        }
+    }, [flushPendingScroll, setDashboardScrollY])
 
     const workspacesHydrated = workspacesStatus.hasHydrated
     const stateHydrated = stateEngineStatus.hasHydrated
@@ -243,6 +415,7 @@ function Dashboard() {
 
         if (!isAuthenticated) {
             addWorkspace(name.trim(), description.trim())
+            clearCreateWorkspaceDraft()
             setName('')
             setDescription('')
             setClientSlug('')
@@ -271,11 +444,97 @@ function Dashboard() {
             setOfflineNotice(null)
         }
 
+        clearCreateWorkspaceDraft()
         setName('')
         setDescription('')
         setClientSlug('')
         setShowModal(false)
     }
+
+    const handleOpenCreateModal = () => {
+        const latestDraft = useNavigationStore.getState().createWorkspaceDraft
+        setName(latestDraft?.name ?? '')
+        setDescription(latestDraft?.description ?? '')
+        setClientSlug(latestDraft?.clientSlug ?? '')
+        setCreateError(null)
+        setShowModal(true)
+    }
+
+    const handleDiscardCreateDraft = () => {
+        clearCreateWorkspaceDraft()
+        setName('')
+        setDescription('')
+        setClientSlug('')
+        setCreateError(null)
+    }
+
+    const resumableWorkspace = resolveResumableWorkspace({
+        lastVisitedRoute,
+        lastWorkspaceId,
+        lastVisitedAt,
+        dismissedResumeWorkspaceId,
+        workspaces,
+    })
+
+    // Fall back cleanly if the previously tracked workspace was deleted or is absent from a complete catalog
+    useEffect(() => {
+        if (!navigationStatus.hasHydrated || !workspacesHydrated) return
+        if (!lastWorkspaceId) return
+        if (isWorkspaceDeleted(lastWorkspaceId)) {
+            clearLastVisitedWorkspace()
+            return
+        }
+        const canVerifyFullCatalog =
+            !isAuthenticated ||
+            (!isLoadingRemote && pagination !== null && pagination.totalPages <= 1)
+        if (
+            canVerifyFullCatalog &&
+            !workspaces.some((w) => w.id === lastWorkspaceId)
+        ) {
+            clearLastVisitedWorkspace()
+        }
+    }, [
+        navigationStatus.hasHydrated,
+        workspacesHydrated,
+        lastWorkspaceId,
+        isAuthenticated,
+        isLoadingRemote,
+        pagination,
+        workspaces,
+        clearLastVisitedWorkspace,
+    ])
+
+    const handleResumeWorkspace = () => {
+        if (!resumableWorkspace) return
+        const currentWorkspaces = useWorkspaceStore.getState().workspaces
+        const stillAccessible =
+            !isWorkspaceDeleted(resumableWorkspace.workspace.id) &&
+            currentWorkspaces.some(
+                (w) => w.id === resumableWorkspace.workspace.id
+            )
+        if (!stillAccessible) {
+            clearLastVisitedWorkspace()
+            setResumeNotice(
+                'The saved workspace is no longer available. Stayed on Dashboard.'
+            )
+            return
+        }
+        flushPendingScroll()
+        navigate(resumableWorkspace.route)
+    }
+
+    const resumableSession = resumableWorkspace
+        ? sessions[resumableWorkspace.workspace.id]
+        : undefined
+    const hasPendingCreateDraft = hasNonEmptyCreateDraft(createWorkspaceDraft)
+    const latestCloudWorkspace = isAuthenticated
+        ? selectLatestCloudWorkspace(workspaces)
+        : null
+    const showCloudRecoverySection =
+        isAuthenticated &&
+        !resumableWorkspace &&
+        (!latestCloudWorkspace ||
+            dismissedCloudWorkspaceId !== latestCloudWorkspace.id)
 
     const totalWorkspaceDisplayCount =
         isAuthenticated && pagination
@@ -361,17 +620,21 @@ function Dashboard() {
                                 </button>
                             )}
 
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setCreateError(null)
-                                    setShowModal(true)
-                                }}
-                                className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-700"
-                            >
-                                <Plus size={18} />
-                                New Workspace
-                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={handleOpenCreateModal}
+                                    className="flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-700"
+                                >
+                                    <Plus size={18} />
+                                    New Workspace
+                                </button>
+                                {hasPendingCreateDraft && (
+                                    <span className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
+                                        Draft saved
+                                    </span>
+                                )}
+                            </div>
                         </div>
                     </section>
 
@@ -436,6 +699,180 @@ function Dashboard() {
                         status={syncBadgeStatus}
                         message={syncBadgeMessage}
                     />
+
+                    {resumeNotice && (
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                            <span>{resumeNotice}</span>
+                            <button
+                                type="button"
+                                onClick={() => setResumeNotice(null)}
+                                aria-label="Dismiss resume notice"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                    )}
+
+                    {resumableWorkspace && (
+                        <section
+                            role="region"
+                            aria-label="Resume where you left off"
+                            className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-indigo-200 bg-white px-5 py-4 shadow-sm"
+                        >
+                            <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
+                                        <RotateCcw size={12} aria-hidden="true" />
+                                        Resume Where You Left Off
+                                    </span>
+                                    {resumableSession?.workflowStage && (
+                                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                                            Stage:{' '}
+                                            {resumableSession.workflowStage}
+                                        </span>
+                                    )}
+                                </div>
+                                <p className="mt-1.5 truncate text-sm font-semibold text-slate-900">
+                                    {resumableWorkspace.workspace.name}
+                                </p>
+                                <p className="text-xs text-slate-600">
+                                    {resumableSession?.pendingAction?.label
+                                        ? `Pending: ${resumableSession.pendingAction.label}`
+                                        : resumableWorkspace.lastVisitedAt
+                                          ? `Last visited ${new Date(resumableWorkspace.lastVisitedAt).toLocaleString()}`
+                                          : 'Continue editing where you left off'}
+                                </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        dismissResumeBanner(
+                                            resumableWorkspace.workspace.id
+                                        )
+                                    }
+                                    className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                                >
+                                    Dismiss
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleResumeWorkspace}
+                                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700"
+                                >
+                                    Resume Workspace
+                                    <ArrowRight size={14} aria-hidden="true" />
+                                </button>
+                            </div>
+                        </section>
+                    )}
+
+                    {showCloudRecoverySection && (
+                        <section
+                            role="region"
+                            aria-label="Continue from cloud"
+                            className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-sm"
+                        >
+                            {isLoadingRemote && !latestCloudWorkspace ? (
+                                <p className="text-sm text-slate-500">
+                                    Checking synced cloud workspaces...
+                                </p>
+                            ) : remoteError && !latestCloudWorkspace ? (
+                                <div
+                                    role="alert"
+                                    className="flex flex-wrap items-center justify-between gap-3 text-sm text-amber-800"
+                                >
+                                    <span>
+                                        Cloud recovery unavailable: {remoteError}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            void fetchWorkspaces(page, PAGE_SIZE)
+                                        }
+                                        className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                                    >
+                                        Retry Cloud Recovery
+                                    </button>
+                                </div>
+                            ) : !latestCloudWorkspace ? (
+                                <p className="text-sm text-slate-600">
+                                    No synced cloud workspaces yet — save and
+                                    sync a snapshot on any workspace to resume
+                                    from another device.
+                                </p>
+                            ) : (
+                                <div className="flex flex-wrap items-center justify-between gap-4">
+                                    <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
+                                                <CloudUpload
+                                                    size={12}
+                                                    aria-hidden="true"
+                                                />
+                                                Continue from Cloud
+                                            </span>
+                                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+                                                Server v
+                                                {
+                                                    latestCloudWorkspace.currentServerVersion
+                                                }
+                                            </span>
+                                            {typeof latestCloudWorkspace.schemaVersion ===
+                                                'number' && (
+                                                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
+                                                    Schema v
+                                                    {
+                                                        latestCloudWorkspace.schemaVersion
+                                                    }
+                                                </span>
+                                            )}
+                                        </div>
+                                        <p className="mt-1.5 truncate text-sm font-semibold text-slate-900">
+                                            {latestCloudWorkspace.name}
+                                        </p>
+                                        <p className="text-xs text-slate-600">
+                                            Resumes latest synced server state (
+                                            {new Date(
+                                                latestCloudWorkspace.updatedAt
+                                            ).toLocaleString()}
+                                            ). Unsynced offline edits on other
+                                            devices remain local until synced.
+                                        </p>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                setDismissedCloudWorkspaceId(
+                                                    latestCloudWorkspace.id
+                                                )
+                                            }
+                                            className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                                        >
+                                            Dismiss
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                flushPendingScroll()
+                                                navigate(
+                                                    `/workspace/${encodeURIComponent(latestCloudWorkspace.id)}`
+                                                )
+                                            }}
+                                            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700"
+                                        >
+                                            Open Cloud Workspace
+                                            <ArrowRight
+                                                size={14}
+                                                aria-hidden="true"
+                                            />
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </section>
+                    )}
 
                     {!isAuthenticated && demoCount > 0 && (
                         <div
@@ -524,7 +961,7 @@ function Dashboard() {
                                         type="button"
                                         disabled={page <= 0 || isLoadingRemote}
                                         onClick={() =>
-                                            setPage((p) => Math.max(0, p - 1))
+                                            setPage(Math.max(0, page - 1))
                                         }
                                         className="rounded border border-slate-200 bg-white px-2.5 py-1 hover:bg-slate-50 disabled:opacity-50"
                                     >
@@ -540,7 +977,7 @@ function Dashboard() {
                                             page + 1 >= pagination.totalPages ||
                                             isLoadingRemote
                                         }
-                                        onClick={() => setPage((p) => p + 1)}
+                                        onClick={() => setPage(page + 1)}
                                         className="rounded border border-slate-200 bg-white px-2.5 py-1 hover:bg-slate-50 disabled:opacity-50"
                                     >
                                         Next
@@ -593,8 +1030,9 @@ function Dashboard() {
                     <section
                         className="grid gap-6 lg:grid-cols-2"
                     >
-                        <div id="activity-section">
+                        <div id="activity-section" className="space-y-6">
                             <ActivityTimeline />
+                            {isAuthenticated && <ActiveSessionsPanel />}
                         </div>
 
                         <div
@@ -694,6 +1132,19 @@ function Dashboard() {
                         </div>
                     )}
 
+                    {hasPendingCreateDraft && (
+                        <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900">
+                            <span>Unfinished draft saved locally</span>
+                            <button
+                                type="button"
+                                onClick={handleDiscardCreateDraft}
+                                className="font-semibold text-indigo-700 hover:text-indigo-900"
+                            >
+                                Discard Draft
+                            </button>
+                        </div>
+                    )}
+
                     <label
                         htmlFor="create-workspace-name"
                         className="mb-2 block text-sm font-medium text-slate-700"
@@ -703,7 +1154,15 @@ function Dashboard() {
                     <input
                         id="create-workspace-name"
                         value={name}
-                        onChange={(e) => setName(e.target.value)}
+                        onChange={(e) => {
+                            const nextName = e.target.value
+                            setName(nextName)
+                            setCreateWorkspaceDraft({
+                                name: nextName,
+                                description,
+                                clientSlug,
+                            })
+                        }}
                         placeholder="e.g. Annual Sales Report"
                         required
                         maxLength={80}
@@ -723,7 +1182,15 @@ function Dashboard() {
                     <textarea
                         id="create-workspace-description"
                         value={description}
-                        onChange={(e) => setDescription(e.target.value)}
+                        onChange={(e) => {
+                            const nextDesc = e.target.value
+                            setDescription(nextDesc)
+                            setCreateWorkspaceDraft({
+                                name,
+                                description: nextDesc,
+                                clientSlug,
+                            })
+                        }}
                         placeholder="Describe your workspace..."
                         maxLength={250}
                         rows={3}
@@ -744,7 +1211,15 @@ function Dashboard() {
                             <input
                                 id="create-client-slug"
                                 value={clientSlug}
-                                onChange={(e) => setClientSlug(e.target.value)}
+                                onChange={(e) => {
+                                    const nextSlug = e.target.value
+                                    setClientSlug(nextSlug)
+                                    setCreateWorkspaceDraft({
+                                        name,
+                                        description,
+                                        clientSlug: nextSlug,
+                                    })
+                                }}
                                 placeholder="e.g. annual-sales-report"
                                 maxLength={CLIENT_SLUG_MAX_LENGTH}
                                 aria-invalid={Boolean(createError)}
