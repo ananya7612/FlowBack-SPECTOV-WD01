@@ -189,3 +189,100 @@ Manually checked in Chrome and Edge:
 - **Account isolation:** A separate test account could not see or open the first account's workspace, including through a direct workspace URL.
 
 These results describe local verification only. **FlowBack is not publicly deployed at this time.** Manual checks cover the specific flows listed, not every possible state or device combination.
+
+
+---
+
+## Judge's Guide: Feature-by-Feature Verification
+
+This section provides a practical route for reviewers who want to run FlowBack locally and inspect its main workflows. Complete the [Local Setup Instructions](#local-setup-instructions) first, then sign in to the application.
+
+### 1. Dashboard and workspace navigation
+
+1. Sign in and open the Dashboard.
+2. Review the workspace cards, summary statistics, search, and any visible pending-sync or recovery indicators.
+3. Open a workspace, such as the sample **Retail Sales Performance Dashboard** when it is present in the seeded/demo data.
+4. Inspect the analytics preview, KPI cards, charts, filters, and workspace navigation.
+
+**Expected result:** The reviewer can open a workspace and inspect its dashboard. Analytics figures are sample demonstration data, as described in the Sample Analytics Data Notice.
+
+### 2. Workspace state persistence
+
+1. Open a workspace.
+2. Change a supported persisted setting, such as the analytics period.
+3. Add or edit content in **Analyst Notes**.
+4. Scroll within the workspace.
+5. Wait for the save/debounce indicator to settle, then reload the page.
+
+**Expected result:** The tested persisted values, notes, and saved scroll position are restored when the workspace is reopened or reloaded. Persistence applies to the supported workspace state; it does not mean every visual element or sample chart value is independently stored.
+
+### 3. Snapshots and restoration
+
+1. Open a workspace and click **Save Snapshot**.
+2. Locate the **Recovery Timeline** / snapshot history.
+3. Inspect the available versions. Use **Find** when looking up a version number is available.
+4. Choose an older snapshot and use **Restore**.
+5. Review the restored workspace and the newly created pre-restore safety snapshot.
+
+**Expected result:** A snapshot is available in the timeline, and restoring an older version first creates a safety backup before applying the selected state.
+
+### 4. Offline editing and reconnect synchronization
+
+1. Open browser Developer Tools and select **Network**.
+2. Change the network throttling dropdown from **No throttling** to **Offline**.
+3. Return to FlowBack and edit **Analyst Notes**.
+4. Click **Save Snapshot** to exercise the offline snapshot path.
+5. Look for the local-save / **Pending Sync** status.
+6. Return to Developer Tools and change **Offline** back to **No throttling**.
+7. Wait for synchronization to complete and review the resulting status.
+
+**Expected result:** Offline changes are stored locally in IndexedDB and queued for synchronization. When connectivity returns, queued work is replayed in dependency order. Do not interpret a pending indicator as proof that server synchronization has completed; wait for the connected/synced confirmation.
+
+### 5. Conflict detection and resolution
+
+Conflict controls are workflow-driven; they are not necessarily a permanent item in the main sidebar. A conflict appears when a client attempts to sync a workspace update based on a stale server version.
+
+1. Use two authenticated sessions/devices for the same test account and open the same workspace in both.
+2. Make and sync a change from one session so the server version advances.
+3. From the other session, attempt to sync a change based on its older workspace version.
+4. Review the resulting conflict notification / conflict-resolution UI when the stale-version conflict is detected.
+5. Inspect the server and local versions shown by the conflict UI.
+6. Test **Merge & Save** or **Keep Server** using a disposable test conflict. Create a separate test conflict before trying a different strategy.
+
+**Expected result:** A stale-version collision is detected instead of silently overwriting the newer server state. The conflict UI offers the available resolution strategies. The Keep Local path is implemented in the documented workflow but was not independently confirmed in the manual verification recorded above; reviewers should treat it as requiring separate validation.
+
+**Important:** Do not look for a standalone Conflict Center if no conflict has been generated. If the conflict UI does not appear, first verify that the two sessions are using the same account and workspace, and that the older session is attempting to sync against a version that has already advanced on the server.
+
+### 6. Recovery Event History
+
+1. Open the workspace recovery panel.
+2. Locate **Recovery Event History**.
+3. Review the newest-first event list and navigate pages when more entries are available.
+4. Look for event types such as `SYNC_SUCCESS`, `SYNC_CONFLICT`, and `CONFLICT_RESOLVED` after performing the corresponding actions.
+
+**Expected result:** The history provides an auditable record of synchronization and conflict-related events. Events appear only after the corresponding workflow has occurred.
+
+### 7. Device sessions and account isolation
+
+1. Open **Active Devices & Sessions** / the session-management area.
+2. Review the current device and other active sessions.
+3. Use a separate test session to validate revocation; avoid revoking the session currently being used for the walkthrough.
+4. Sign in with a second test account in a separate browser profile.
+5. Compare its workspace list with the first account and, where appropriate, attempt to open a first-account workspace URL.
+
+**Expected result:** Revoking another active session prevents that session from continuing to use the account. A separate account must not be able to see or access another user's workspaces.
+
+### Troubleshooting
+
+| Symptom | Checks |
+| --- | --- |
+| Frontend cannot reach the API | Confirm the backend is running on port `8080`, the frontend dev server is running on `5173`, and the local Vite proxy / environment settings match the setup. |
+| Backend cannot connect to MySQL | Confirm MySQL is running, `flowback_db` exists, and `DB_URL`, `DB_USERNAME`, and `DB_PASSWORD` are correct. |
+| Login or token errors | Check backend JWT configuration and use the configured local environment values; never publish secrets in screenshots or documentation. |
+| Offline changes remain pending | Restore network connectivity, wait for the queue to flush, and check the app's sync status and backend availability. |
+| No conflict controls are visible | Generate a genuine stale-version conflict using two sessions on the same account and workspace; conflict controls are not a permanent navigation destination. |
+| A feature looks different from the screenshots | Screenshots are representative. UI state and available records can vary with the account, seeded data, and actions already performed. |
+
+### Verification scope and limitations
+
+The automated and manual results in [Final Verification Results](#final-verification-results-7-december-2026) describe the checks actually run. They should not be interpreted as proof that every browser, device, network condition, or conflict strategy has been exhaustively tested. The **Keep Local** manual flow was not independently confirmed in the recorded verification. Production deployment is not currently available; reviewers should use the local setup instructions unless a separate hosted URL is supplied.
