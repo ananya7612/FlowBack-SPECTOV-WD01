@@ -52,6 +52,21 @@ Spring Boot 4.2 Backend (Java 25 + Spring Security + JPA + Flyway)
 
 ---
 
+## Table of Contents
+
+- [Problem & Solution](#problem--solution-spectov-wd-01)
+- [Key Features](#key-features--workflows)
+- [Architecture & Technology Stack](#architecture--technology-stack)
+- [Local Setup Instructions](#local-setup-instructions)
+- [Testing & Build Commands](#testing--build-commands)
+- [Demo Walkthrough](#demo-walkthrough)
+- [Project Screenshots](#project-screenshots)
+- [Final Verification Results](#final-verification-results-7-december-2026)
+- [Judge's Guide](#judges-guide-feature-by-feature-verification)
+- [Troubleshooting](#troubleshooting)
+
+---
+
 ## Local Setup Instructions
 
 ### Prerequisites
@@ -89,20 +104,34 @@ Never commit real secrets, `.env` files, or credentials. Reference templates are
 - `VITE_API_BASE_URL` — Public API base URL baked at build time (default `/api`)
 - `VITE_BACKEND_ORIGIN` — Vite dev proxy target for `/api` in local development (default `http://localhost:8080`)
 
-### 3. Run Locally
+### 3. Install and Run Locally
+
+Open the repository root in your terminal. Install frontend dependencies once:
 
 ```powershell
-# Terminal 1 — Backend
-cd backend
-mvn.cmd spring-boot:run
-
-# Terminal 2 — Frontend
 cd frontend
 npm install
+```
+
+Then use **two separate terminals**:
+
+**Terminal 1 — Backend** (from the repository root):
+
+```powershell
+cd backend
+mvn.cmd spring-boot:run
+```
+
+**Terminal 2 — Frontend** (from the repository root):
+
+```powershell
+cd frontend
 npm run dev
 ```
 
-Open `http://localhost:5173`. See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/README.md) for detailed API docs and store architecture.
+Open `http://localhost:5173` in your browser. Keep both terminals running while using the application.
+
+For detailed backend API and synchronization behaviour, see [backend/README.md](backend/README.md). For frontend store and UI architecture, see [frontend/README.md](frontend/README.md).
 
 ---
 
@@ -204,7 +233,7 @@ This section provides a practical route for reviewers who want to run FlowBack l
 3. Open a workspace, such as the sample **Retail Sales Performance Dashboard** when it is present in the seeded/demo data.
 4. Inspect the analytics preview, KPI cards, charts, filters, and workspace navigation.
 
-**Expected result:** The reviewer can open a workspace and inspect its dashboard. Analytics figures are sample demonstration data, as described in the Sample Analytics Data Notice.
+**Expected result:** The reviewer can open a workspace and inspect its dashboard. Analytics figures use the sample demonstration dataset described in the Sample Analytics Data Notice below.
 
 ### 2. Workspace state persistence
 
@@ -249,9 +278,9 @@ Conflict controls are workflow-driven; they are not necessarily a permanent item
 5. Inspect the server and local versions shown by the conflict UI.
 6. Test **Merge & Save** or **Keep Server** using a disposable test conflict. Create a separate test conflict before trying a different strategy.
 
-**Expected result:** A stale-version collision is detected instead of silently overwriting the newer server state. The conflict UI offers the available resolution strategies. The Keep Local path is implemented in the documented workflow but was not independently confirmed in the manual verification recorded above; reviewers should treat it as requiring separate validation.
+**Expected result:** FlowBack detects the stale-version collision and presents the available resolution choices rather than silently overwriting the newer server state. **Keep Server** and **Merge & Save** were manually exercised during project verification. **Keep Local** is implemented in the documented workflow but was not independently confirmed in that manual verification.
 
-**Important:** Do not look for a standalone Conflict Center if no conflict has been generated. If the conflict UI does not appear, first verify that the two sessions are using the same account and workspace, and that the older session is attempting to sync against a version that has already advanced on the server.
+**Important:** Conflict controls are contextual, not a permanent sidebar destination. They appear after a genuine stale-version conflict has been generated. If they do not appear, confirm that both sessions use the same account and workspace, and that one session is syncing from an older server version.
 
 ### 6. Recovery Event History
 
@@ -285,4 +314,4 @@ Conflict controls are workflow-driven; they are not necessarily a permanent item
 
 ### Verification scope and limitations
 
-The automated and manual results in [Final Verification Results](#final-verification-results-7-december-2026) describe the checks actually run. They should not be interpreted as proof that every browser, device, network condition, or conflict strategy has been exhaustively tested. The **Keep Local** manual flow was not independently confirmed in the recorded verification. Production deployment is not currently available; reviewers should use the local setup instructions unless a separate hosted URL is supplied.
+The results in [Final Verification Results](#final-verification-results-7-december-2026) describe the automated and manual checks actually performed; they are not an exhaustive certification across all browsers, devices, or network conditions. The **Keep Local** strategy has not yet been independently confirmed in the recorded manual verification. FlowBack is not publicly deployed, so reviewers should use the local setup instructions.
