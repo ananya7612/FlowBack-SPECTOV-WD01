@@ -160,3 +160,32 @@ mvn.cmd clean package     # Compile, test, and package production JAR
 
 - **GitHub Repository:** https://github.com/ananya7612/FlowBack-SPECTOV-WD01
 - **Deployment Status:** Production deployment is not currently available. FlowBack is configured and verified for local development and containerized/static-host deployment preparation (`backend/Dockerfile`, `frontend/public/_redirects`, `frontend/vercel.json`) without live hosted URLs.
+
+
+---
+
+## Final Verification Results (7 December 2026)
+
+### Automated checks
+
+| Check | Result |
+| --- | --- |
+| Frontend tests | **114 passed** across 9 test files |
+| Backend tests | **63 passed** |
+| Total automated tests | **177 passed, 0 failures, 0 errors** |
+| Frontend lint | Passed |
+| Frontend production build | Passed |
+| Backend Maven test build | Passed |
+| Gitleaks | No secrets detected in the working tree or local Git history at the time of the scan |
+
+### Manual browser checks
+
+Manually checked in Chrome and Edge:
+
+- **State restoration:** Changed chart selection, region, Analyst Notes and a pending workflow action; refreshed and confirmed the tested state returned.
+- **Cross-browser synchronization:** Changes made in Chrome appeared in Edge and vice versa without manually refreshing the receiving session.
+- **Conflict resolution:** **Keep Server** and **Merge & Save** were manually exercised and confirmed. The **Keep Local** button flow has not yet been independently confirmed.
+- **Device-session revocation:** Revoked another active session; the revoked browser was redirected to sign-in.
+- **Account isolation:** A separate test account could not see or open the first account's workspace, including through a direct workspace URL.
+
+These results describe local verification only. **FlowBack is not publicly deployed at this time.** Manual checks cover the specific flows listed, not every possible state or device combination.
